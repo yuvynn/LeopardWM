@@ -58,6 +58,7 @@ impl Workspace {
         }
 
         let target_row = row_idx.min(self.rows.len().saturating_sub(1));
+        self.single_column_manual_for_row(target_row);
         let column_width = width
             .unwrap_or(self.default_column_width)
             .max(MIN_COLUMN_WIDTH);
@@ -144,6 +145,7 @@ impl Workspace {
             return Err(LayoutError::DuplicateWindow(window_id));
         }
         let target_row = row_idx.min(self.rows.len().saturating_sub(1));
+        self.single_column_manual_for_row(target_row);
         let column_width = width
             .unwrap_or(self.default_column_width)
             .max(MIN_COLUMN_WIDTH);
@@ -209,6 +211,7 @@ impl Workspace {
             return Err(LayoutError::DuplicateWindow(window_id));
         }
         let target_row = row_idx.min(self.rows.len().saturating_sub(1));
+        self.single_column_manual_for_row(target_row);
         let column_width = width
             .unwrap_or(self.default_column_width)
             .max(MIN_COLUMN_WIDTH);
@@ -357,6 +360,9 @@ impl Workspace {
     /// Remove a window from the workspace (searches all rows).
     /// If removing the last window from a column, the column is removed.
     pub fn remove_window(&mut self, window_id: WindowId) -> Result<(), LayoutError> {
+        if let Some((row_idx, _, _)) = self.find_window_location_rc(window_id) {
+            self.single_column_manual_for_row(row_idx);
+        }
         for row in self.rows.iter_mut() {
             for (col_idx, column) in row.columns.iter_mut().enumerate() {
                 if let Some(removed_idx) = column.remove_window(window_id) {
@@ -466,6 +472,26 @@ impl Workspace {
             self.adjust_focus_to_visible_in_column();
         }
         self.sync_active_tab_to_focus();
+    }
+
+    /// Move focus to the column on the left in the focused row, wrapping to the
+    /// last visible column when `wrap` is true and no visible column lies to the left.
+    pub fn focus_left_with_wrap(&mut self, wrap: bool) {
+        if wrap && !self.has_visible_column(true) {
+            self.focus_end();
+        } else {
+            self.focus_left();
+        }
+    }
+
+    /// Move focus to the column on the right in the focused row, wrapping to the
+    /// first visible column when `wrap` is true and no visible column lies to the right.
+    pub fn focus_right_with_wrap(&mut self, wrap: bool) {
+        if wrap && !self.has_visible_column(false) {
+            self.focus_start();
+        } else {
+            self.focus_right();
+        }
     }
 
     /// Move focus to the first (leftmost) column with a visible window in the focused row.
@@ -681,6 +707,8 @@ impl Workspace {
         if source_row == target_row {
             return Ok(());
         }
+        self.single_column_manual_for_row(source_row);
+        self.single_column_manual_for_row(target_row);
 
         let (width, cache) = match &self.rows[source_row].columns[source_col].maximized_restore {
             Some(restore) => (restore.original_width, restore.width_fraction_cache.clone()),
@@ -1252,5 +1280,45 @@ impl Workspace {
             }
         };
         target.filter(|&id| id != from)
+    }
+
+    /// Like [`Self::floating_focus_target`], except that when `wrap` is true and no floating
+    /// window lies strictly to the left or right by center, focus wraps to the opposite extreme
+    /// by horizontal center (`2 * x + width`), matching normal left/right stepping.
+    ///
+    /// Ties go to the window earlier in the floating list, and a lone visible float returns `None`.
+    pub fn floating_focus_target_with_wrap(
+        &self,
+        from: WindowId,
+        to: FloatingFocus,
+        wrap: bool,
+    ) -> Option<WindowId> {
+        if let Some(target) = self.floating_focus_target(from, to) {
+            return Some(target);
+        }
+        if !wrap {
+            return None;
+        }
+        let wrap_right = match to {
+            FloatingFocus::Right => true,
+            FloatingFocus::Left => false,
+            _ => return None,
+        };
+        let candidates: Vec<&FloatingWindow> = self
+            .floating_windows
+            .iter()
+            .filter(|f| !self.minimized_windows.contains(&f.id))
+            .collect();
+        if !candidates.iter().any(|f| f.id == from) {
+            return None;
+        }
+        // Doubled centers keep odd sizes exact and match floating_focus_target.
+        let center_x = |r: &Rect| 2 * i64::from(r.x) + i64::from(r.width);
+        let target = if wrap_right {
+            candidates.iter().min_by_key(|f| center_x(&f.rect))
+        } else {
+            candidates.iter().min_by_key(|f| Reverse(center_x(&f.rect)))
+        };
+        target.map(|f| f.id).filter(|&id| id != from)
     }
 }

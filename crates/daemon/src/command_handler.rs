@@ -14,7 +14,7 @@ use leopardwm_ipc::{
 };
 use leopardwm_platform_win32::{
     enumerate_windows, get_process_executable, monitor_above, monitor_below, monitor_left_of,
-    monitor_right_of, monitor_to_left, monitor_to_right, ManageBlock, MonitorId, MonitorInfo,
+    monitor_next, monitor_right_of, ManageBlock, MonitorId, MonitorInfo,
 };
 use std::collections::HashMap;
 use tracing::{debug, info, warn};
@@ -54,8 +54,16 @@ enum WorkspaceCommandChange {
 }
 
 #[derive(Clone, Copy)]
+enum VerticalWorkspaceMove {
+    WithinWorkspace,
+    Blocked,
+    CrossEdge,
+}
+
+#[derive(Clone, Copy)]
 enum MoveFocusAction {
     SyncNow,
+    SyncDetached,
     DeferToFollow,
     Suppress,
 }
@@ -138,6 +146,7 @@ mod unknown_config_key_health_tests {
             daemon_log: None,
             unknown_config_keys: Some(bounded),
             window_ops: None,
+            motion: None,
         };
         assert!(serde_json::to_vec(&response).unwrap().len() < leopardwm_ipc::MAX_IPC_MESSAGE_SIZE);
         assert_eq!(limit_unknown_config_keys(vec!["short".into()]), ["short"]);
@@ -181,6 +190,7 @@ fn is_focus_navigation(cmd: &IpcCommand) -> bool {
             | FocusMonitorRight
             | FocusMonitorUp
             | FocusMonitorDown
+            | FocusMonitorNext
             | MoveWindowToMonitorLeft
             | MoveWindowToMonitorRight
             | MoveWindowToMonitorUp
@@ -203,9 +213,10 @@ fn fullscreen_policy(cmd: &IpcCommand) -> FullscreenPolicy {
         | FocusRowDown
         | FocusRow { .. } => FullscreenPolicy::FollowFocus,
         MoveColumnLeft | MoveColumnRight | MoveColumnToStart | MoveColumnToEnd | MoveWindowLeft
-        | MoveWindowRight | MoveWindowUp | MoveWindowDown | MoveWindowToRowUp
-        | MoveWindowToRowDown | ExpelToLeft | ExpelToRight | ConsumeFromLeft | ConsumeFromRight
-        | ToggleTabbed => FullscreenPolicy::Exit,
+        | MoveWindowRight | MoveWindowToRowUp | MoveWindowToRowDown | ExpelToLeft
+        | ExpelToRight | ConsumeFromLeft | ConsumeFromRight | ToggleTabbed => {
+            FullscreenPolicy::Exit
+        }
         Resize { .. }
         | Scroll { .. }
         | NudgeLeft
@@ -226,7 +237,8 @@ fn fullscreen_policy(cmd: &IpcCommand) -> FullscreenPolicy {
         | FocusFloating
         | FocusTiling
         | SwitchFocusFloatingTiling => FullscreenPolicy::Suppress,
-        ToggleFloating | Float | Tile => FullscreenPolicy::Allow,
+        // Vertical moves decide whether to exit after resolving the workspace edge.
+        MoveWindowUp | MoveWindowDown | ToggleFloating | Float | Tile => FullscreenPolicy::Allow,
         _ => FullscreenPolicy::Allow,
     }
 }
@@ -354,7 +366,208 @@ pub(crate) fn prepare_workspace_for_focus(
     false
 }
 
+#[cfg(test)]
+pub(crate) mod snapshot_return_observation {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(crate) static CANCELED: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn snapshot_cancel_pending(wid: u64) {
+        leopardwm_platform_win32::snapshot::snapshot_cancel_pending(wid);
+        CANCELED.with(|canceled| {
+            if let Some(canceled) = canceled.borrow_mut().as_mut() {
+                canceled.push(wid);
+            }
+        });
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) use leopardwm_platform_win32::snapshot::snapshot_cancel_pending;
+#[cfg(test)]
+pub(crate) use snapshot_return_observation::snapshot_cancel_pending;
+
 impl AppState {
+    pub(crate) fn cancel_incoming_snapshots(&self, placements: &[WindowPlacement]) {
+        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+            for placement in placements {
+                snapshot_cancel_pending(placement.window_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn allow_test_park_window(wid: u64) -> bool {
+        let mut pid = 0u32;
+        let hwnd = windows::Win32::Foundation::HWND(wid as usize as *mut _);
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid == std::process::id()
+    }
+
+    pub(crate) fn park_inactive_workspace_windows_with_cache(
+        &mut self,
+        window_ids: &[u64],
+        owner_answers: &mut std::collections::HashMap<u32, bool>,
+    ) {
+        if window_ids.is_empty() {
+            return;
+        }
+        let (current, _) = self.partition_managed_window_admissions(window_ids);
+        #[cfg(test)]
+        let current: Vec<_> = current
+            .into_iter()
+            .filter(|&(wid, _)| Self::allow_test_park_window(wid))
+            .collect();
+        if current.is_empty() {
+            return;
+        }
+        let deferred =
+            leopardwm_platform_win32::move_windows_offscreen_with_identity(&current, owner_answers);
+        for (wid, _) in current {
+            if deferred.contains(&wid) {
+                self.pending_inactive_workspace_parks.insert(wid);
+            } else {
+                self.pending_inactive_workspace_parks.remove(&wid);
+            }
+        }
+    }
+
+    fn park_workspace_windows_with_cache(
+        &mut self,
+        window_ids: &[u64],
+        owner_answers: &mut std::collections::HashMap<u32, bool>,
+    ) {
+        if window_ids.is_empty() {
+            return;
+        }
+        if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+            let (current, _) = self.partition_managed_window_admissions(window_ids);
+            #[cfg(test)]
+            let current: Vec<_> = current
+                .into_iter()
+                .filter(|&(wid, _)| Self::allow_test_park_window(wid))
+                .collect();
+            for (wid, _) in current {
+                let _ = leopardwm_platform_win32::queue_window_offscreen(wid);
+                if leopardwm_platform_win32::is_marked_placement_owner(wid)
+                    && leopardwm_platform_win32::pending_async_position(wid)
+                {
+                    self.pending_inactive_workspace_parks.insert(wid);
+                } else {
+                    self.pending_inactive_workspace_parks.remove(&wid);
+                }
+            }
+        } else {
+            self.park_inactive_workspace_windows_with_cache(window_ids, owner_answers);
+        }
+    }
+
+    pub(crate) fn clear_pending_inactive_parks_for_windows(&mut self, window_ids: &[u64]) {
+        if self.pending_inactive_workspace_parks.is_empty() {
+            return;
+        }
+        let cancel_ids: Vec<u64> = window_ids
+            .iter()
+            .copied()
+            .filter(|wid| self.pending_inactive_workspace_parks.remove(wid))
+            .collect();
+        if !cancel_ids.is_empty() {
+            // Cancels only the pending sentinel correction; keeps the mover
+            // mark so layout continues routing hung owners through the mover.
+            leopardwm_platform_win32::cancel_window_placement_moves(&cancel_ids);
+        }
+    }
+
+    pub(crate) fn clear_pending_inactive_parks_for_workspace(
+        &mut self,
+        monitor: MonitorId,
+        ws_idx: usize,
+    ) {
+        if self.pending_inactive_workspace_parks.is_empty() {
+            return;
+        }
+        let returned: Vec<u64> = self
+            .pending_inactive_workspace_parks
+            .iter()
+            .copied()
+            .filter(|&wid| self.find_window_workspace(wid) == Some((monitor, ws_idx)))
+            .collect();
+        self.clear_pending_inactive_parks_for_windows(&returned);
+    }
+
+    /// Re-seal off-screen parks for inactive-workspace windows whose earlier
+    /// deferred mover correction expired while their app stayed hung.
+    pub(crate) fn recheck_inactive_workspace_parks(&mut self) -> bool {
+        if self.paused
+            || self.pending_inactive_workspace_parks.is_empty()
+            || self
+                .apply_worker_cancelled
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let pending: Vec<u64> = self
+            .pending_inactive_workspace_parks
+            .iter()
+            .copied()
+            .collect();
+        let sticky_followers = self.sticky_followers();
+        let mut to_repark = Vec::new();
+        for wid in pending {
+            let Some((monitor_id, ws_idx)) = self.find_window_workspace(wid) else {
+                self.pending_inactive_workspace_parks.remove(&wid);
+                continue;
+            };
+            if ws_idx == self.active_workspace_idx(monitor_id)
+                || self.scratchpad.is_some_and(|pad| pad.window_id == wid)
+                || self.is_application_fullscreen(wid)
+                || sticky_followers.contains(&wid)
+                || !leopardwm_platform_win32::is_window_valid(wid)
+                || self.managed_lifetime_replaced(wid)
+            {
+                self.pending_inactive_workspace_parks.remove(&wid);
+                continue;
+            }
+            let minimized_in_model = self
+                .workspaces
+                .get(&monitor_id)
+                .and_then(|v| v.get(ws_idx))
+                .is_some_and(|ws| ws.is_minimized(wid));
+            if minimized_in_model
+                || leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+                || leopardwm_platform_win32::pending_async_position(wid)
+            {
+                continue;
+            }
+            let Some(rect) = leopardwm_platform_win32::get_window_chrome_rect(wid) else {
+                continue;
+            };
+            if leopardwm_platform_win32::is_move_offscreen_sentinel_rect(&rect) {
+                self.pending_inactive_workspace_parks.remove(&wid);
+                continue;
+            }
+            to_repark.push((wid, self.managed_lifetime_tokens.get(&wid).copied()));
+        }
+        if to_repark.is_empty() {
+            return false;
+        }
+        let mut owner_answers = std::collections::HashMap::new();
+        let deferred = leopardwm_platform_win32::move_windows_offscreen_with_identity(
+            &to_repark,
+            &mut owner_answers,
+        );
+        for (wid, _) in to_repark {
+            if !deferred.contains(&wid) {
+                self.pending_inactive_workspace_parks.remove(&wid);
+            }
+        }
+        true
+    }
+
     pub(crate) fn workspace_placements(
         &self,
         monitor: leopardwm_platform_win32::MonitorId,
@@ -497,10 +710,11 @@ impl AppState {
     }
 
     fn focus_in_fullscreen(&mut self, cmd: &IpcCommand) -> IpcResponse {
+        let focus_wrap = self.config.behavior.focus_wrap;
         let resp = self.execute_workspace_command(false, true, |ws, vw| {
             match cmd {
-                IpcCommand::FocusLeft => ws.focus_left(),
-                IpcCommand::FocusRight => ws.focus_right(),
+                IpcCommand::FocusLeft => ws.focus_left_with_wrap(focus_wrap),
+                IpcCommand::FocusRight => ws.focus_right_with_wrap(focus_wrap),
                 IpcCommand::FocusUp => ws.focus_up(),
                 IpcCommand::FocusDown => ws.focus_down(),
                 IpcCommand::FocusNext => ws.focus_next(),
@@ -600,6 +814,17 @@ impl AppState {
     // policy so an ignored column command does not drop fullscreen either.
     // Some means dispatch is complete; None continues normal dispatch.
     fn apply_floating_policy(&mut self, cmd: &IpcCommand) -> Option<IpcResponse> {
+        if self.detached_float_preview().is_some() {
+            match cmd {
+                IpcCommand::MoveToWorkspace { .. }
+                | IpcCommand::MoveToWorkspacePrev
+                | IpcCommand::MoveToWorkspaceNext => return None,
+                IpcCommand::MoveWindowUp | IpcCommand::MoveWindowDown => {
+                    return Some(IpcResponse::Ok);
+                }
+                _ => {}
+            }
+        }
         let hwnd = self.focused_floating_window()?;
         match floating_policy(cmd) {
             FloatingPolicy::Target => self.handle_floating_target(cmd, hwnd),
@@ -621,21 +846,21 @@ impl AppState {
                 Some(IpcResponse::Ok)
             }
             IpcCommand::MoveToWorkspace { index } => {
-                Some(self.move_window_from_active_workspace(hwnd, index, None))
+                Some(self.move_window_from_active_workspace(hwnd, index, None, false))
             }
             IpcCommand::MoveToWorkspacePrev => {
                 let index = self.relative_workspace_index(false);
-                Some(self.move_window_from_active_workspace(hwnd, index, Some(false)))
+                Some(self.move_window_from_active_workspace(hwnd, index, Some(false), false))
             }
             IpcCommand::MoveToWorkspaceNext => {
                 let index = self.relative_workspace_index(true);
-                Some(self.move_window_from_active_workspace(hwnd, index, Some(true)))
+                Some(self.move_window_from_active_workspace(hwnd, index, Some(true), false))
             }
             IpcCommand::MoveWindowToMonitorLeft => {
-                Some(self.move_to_monitor(Some(hwnd), monitor_to_left, "left"))
+                Some(self.move_to_monitor(Some(hwnd), monitor_left_of, "left"))
             }
             IpcCommand::MoveWindowToMonitorRight => {
-                Some(self.move_to_monitor(Some(hwnd), monitor_to_right, "right"))
+                Some(self.move_to_monitor(Some(hwnd), monitor_right_of, "right"))
             }
             IpcCommand::MoveWindowToMonitorUp => {
                 Some(self.move_to_monitor(Some(hwnd), monitor_above, "up"))
@@ -818,6 +1043,24 @@ impl AppState {
         })
     }
 
+    fn visible_floating_focus_target(
+        &self,
+        ws: &Workspace,
+        key: (MonitorId, usize),
+    ) -> Option<u64> {
+        self.floating_focus
+            .get(&key)
+            .copied()
+            .filter(|id| ws.is_floating(*id) && !ws.is_minimized(*id))
+            .or_else(|| {
+                ws.floating_windows()
+                    .iter()
+                    .rev()
+                    .find(|window| !ws.is_minimized(window.id))
+                    .map(|window| window.id)
+            })
+    }
+
     fn focus_layer(&mut self, cmd: &IpcCommand) -> IpcResponse {
         let Some(ws) = self.focused_workspace() else {
             return IpcResponse::Ok;
@@ -845,18 +1088,7 @@ impl AppState {
             if matches!(cmd, IpcCommand::FocusTiling) {
                 return IpcResponse::Ok;
             }
-            let target = self
-                .floating_focus
-                .get(&key)
-                .copied()
-                .filter(|id| ws.is_floating(*id) && !ws.is_minimized(*id))
-                .or_else(|| {
-                    ws.floating_windows()
-                        .iter()
-                        .rev()
-                        .find(|window| !ws.is_minimized(window.id))
-                        .map(|window| window.id)
-                });
+            let target = self.visible_floating_focus_target(ws, key);
             if let Some(target) = target {
                 self.previous_focused_hwnd = Some(target);
                 self.sync_foreground_window();
@@ -867,7 +1099,8 @@ impl AppState {
 
     // Focus stays among the floating windows and the strip is left alone.
     // With no floating window that way, focus stays put, except that up/down
-    // switch workspace according to workspace_edge_wrap, as they do in the strip.
+    // switch workspace according to workspace_edge_wrap, as they do in the strip,
+    // and left/right wrap to the opposite floating window by center when focus_wrap is true.
     fn focus_among_floating(&mut self, hwnd: u64, to: FloatingFocus) -> IpcResponse {
         let Some(ws) = self.focused_workspace() else {
             return IpcResponse::Ok;
@@ -876,7 +1109,9 @@ impl AppState {
             debug!("Ignoring floating focus {:?} while fullscreen", to);
             return IpcResponse::Ok;
         }
-        if let Some(target) = ws.floating_focus_target(hwnd, to) {
+        if let Some(target) =
+            ws.floating_focus_target_with_wrap(hwnd, to, self.config.behavior.focus_wrap)
+        {
             info!("Floating focus {:?} -> {}", to, target);
             self.previous_focused_hwnd = Some(target);
             self.sync_foreground_window();
@@ -898,7 +1133,17 @@ impl AppState {
     }
 
     pub(crate) fn handle_command(&mut self, cmd: IpcCommand) -> IpcResponse {
-        self.with_icon_refresh_scope(|state| state.handle_command_inner(cmd))
+        // Only navigation that actually changes the selection supersedes a
+        // pending reveal. A reflow or a repeat at the edge is not a new choice.
+        let before = (self.overview_focus_pending
+            && is_focus_navigation(&cmd)
+            && self.foreground_placeholder().is_none())
+        .then(|| self.focused_command_target());
+        let response = self.with_icon_refresh_scope(|state| state.handle_command_inner(cmd));
+        if before.is_some_and(|target| target != self.focused_command_target()) {
+            self.overview_focus_pending = false;
+        }
+        response
     }
 
     fn handle_command_inner(&mut self, cmd: IpcCommand) -> IpcResponse {
@@ -924,16 +1169,8 @@ impl AppState {
             IpcCommand::FocusFloating
             | IpcCommand::FocusTiling
             | IpcCommand::SwitchFocusFloatingTiling => self.focus_layer(&cmd),
-            IpcCommand::FocusLeft => self.execute_workspace_command(false, true, |ws, vw| {
-                ws.focus_left();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Focus left -> column {}", ws.focused_column_index());
-            }),
-            IpcCommand::FocusRight => self.execute_workspace_command(false, true, |ws, vw| {
-                ws.focus_right();
-                ws.ensure_focused_visible_animated(vw);
-                info!("Focus right -> column {}", ws.focused_column_index());
-            }),
+            IpcCommand::FocusLeft => self.focus_horizontal(true),
+            IpcCommand::FocusRight => self.focus_horizontal(false),
             IpcCommand::FocusUp => self.focus_vertical(true),
             IpcCommand::FocusDown => self.focus_vertical(false),
             IpcCommand::FocusNext => self.execute_workspace_command(false, true, |ws, vw| {
@@ -1012,10 +1249,11 @@ impl AppState {
             }
             IpcCommand::MoveWindowToRowUp => self.move_window_to_adjacent_row(true),
             IpcCommand::MoveWindowToRowDown => self.move_window_to_adjacent_row(false),
-            IpcCommand::FocusMonitorLeft => self.focus_monitor(cross_selector.unwrap_or(monitor_to_left), "left"),
-            IpcCommand::FocusMonitorRight => self.focus_monitor(cross_selector.unwrap_or(monitor_to_right), "right"),
+            IpcCommand::FocusMonitorLeft => self.focus_monitor(cross_selector.unwrap_or(monitor_left_of), "left"),
+            IpcCommand::FocusMonitorRight => self.focus_monitor(cross_selector.unwrap_or(monitor_right_of), "right"),
             IpcCommand::FocusMonitorUp => self.focus_monitor(monitor_above, "up"),
             IpcCommand::FocusMonitorDown => self.focus_monitor(monitor_below, "down"),
+            IpcCommand::FocusMonitorNext => self.focus_monitor(monitor_next, "next"),
             IpcCommand::MoveWindowToMonitorLeft => self.dispatch_horizontal_monitor_move(cross_selector, false),
             IpcCommand::MoveWindowToMonitorRight => self.dispatch_horizontal_monitor_move(cross_selector, true),
             IpcCommand::MoveWindowToMonitorUp => self.move_to_monitor(None, monitor_above, "up"),
@@ -1024,7 +1262,7 @@ impl AppState {
             }
             IpcCommand::Resize { delta } => {
                 self.execute_checked_workspace_command(false, |ws, vw| {
-                    let changed = ws.resize_focused_column(delta);
+                    let changed = ws.resize_focused_column(delta, vw);
                     let outcome = ensure_visible_after_mutation(ws, vw, changed);
                     if changed {
                         info!("Resized column by {}", delta);
@@ -1210,12 +1448,65 @@ impl AppState {
         resp
     }
 
+    fn cursor_warp_target_point(&self, hwnd: u64, viewport: Option<Rect>) -> Option<(i32, i32)> {
+        let rect = self.cursor_warp_target_rect(hwnd, viewport)?;
+        leopardwm_platform_win32::cursor_warp_point_in_bounds(rect, viewport)
+    }
+
+    fn cursor_warp_target_rect(&self, hwnd: u64, viewport: Option<Rect>) -> Option<Rect> {
+        if self.paused || self.is_application_fullscreen(hwnd) {
+            return None;
+        }
+        let viewport = viewport?;
+        let workspace = self.focused_workspace()?;
+        // Horizontal scroll animations keep `row.scroll_offset` at the start
+        // until completion, so settle a clone before reading the target rect.
+        let placements = if workspace.is_animating() {
+            let mut settled = workspace.clone();
+            settled.stop_animation();
+            settled.compute_placements(viewport)
+        } else {
+            workspace.compute_placements(viewport)
+        };
+        placements
+            .into_iter()
+            .find(|p| p.window_id == hwnd && p.visibility == Visibility::Visible)
+            .map(|p| p.rect)
+            .filter(|rect| rect.width > 0 && rect.height > 0)
+    }
+
     // `before` is None when mouse_follows_focus does not apply to the command.
-    fn warp_cursor_if_focus_moved(&self, before: Option<Option<u64>>) {
-        if let (Some(before), Some(hwnd)) = (before, self.previous_focused_hwnd) {
-            if Some(hwnd) != before {
-                leopardwm_platform_win32::warp_cursor_to_window(hwnd);
-            }
+    fn warp_cursor_if_focus_moved(&mut self, before: Option<Option<u64>>) {
+        let Some(before) = before else {
+            return;
+        };
+        let Some(hwnd) = self.previous_focused_hwnd else {
+            return;
+        };
+        if Some(hwnd) == before {
+            return;
+        }
+        let viewport = self
+            .monitors
+            .contains_key(&self.focused_monitor)
+            .then(|| self.layout_viewport(self.focused_monitor));
+        let target_point = self.cursor_warp_target_point(hwnd, viewport);
+        #[cfg(not(test))]
+        if let Some((cx, cy)) = target_point {
+            leopardwm_platform_win32::warp_cursor_to_point(cx, cy);
+        } else {
+            leopardwm_platform_win32::warp_cursor_to_window(hwnd, viewport);
+        }
+        #[cfg(test)]
+        {
+            let target = target_point.map_or(
+                crate::state::CursorWarpTarget::Window {
+                    hwnd,
+                    bounds: viewport,
+                },
+                |(cx, cy)| crate::state::CursorWarpTarget::Point(cx, cy),
+            );
+            self.cursor_warp_targets.push(target);
         }
     }
 
@@ -1476,13 +1767,20 @@ impl AppState {
         }
     }
 
-    fn close_window_target(&self) -> Option<u64> {
+    pub(crate) fn focused_command_target(&self) -> Option<u64> {
         self.focused_floating_window()
             .or_else(|| self.focused_workspace().and_then(|ws| ws.focused_window()))
     }
 
+    pub(crate) fn workspace_move_target(&self) -> Option<u64> {
+        let ws = self.focused_workspace()?;
+        self.previous_focused_hwnd
+            .filter(|hwnd| ws.contains_window(*hwnd))
+            .or_else(|| ws.focused_window())
+    }
+
     fn handle_close_window(&mut self) -> IpcResponse {
-        if let Some(hwnd) = self.close_window_target() {
+        if let Some(hwnd) = self.focused_command_target() {
             if let Err(e) = leopardwm_platform_win32::close_window(hwnd) {
                 return IpcResponse::error(format!("Failed to close window: {}", e));
             }
@@ -1603,6 +1901,23 @@ impl AppState {
         (target + 1) as u8
     }
 
+    fn focus_horizontal(&mut self, left: bool) -> IpcResponse {
+        let focus_wrap = self.config.behavior.focus_wrap;
+        self.execute_workspace_command(false, true, |ws, vw| {
+            if left {
+                ws.focus_left_with_wrap(focus_wrap);
+            } else {
+                ws.focus_right_with_wrap(focus_wrap);
+            }
+            ws.ensure_focused_visible_animated(vw);
+            info!(
+                "Focus {} -> column {}",
+                if left { "left" } else { "right" },
+                ws.focused_column_index()
+            );
+        })
+    }
+
     fn focus_vertical(&mut self, up: bool) -> IpcResponse {
         let empty_workspace = self.focused_workspace().is_some_and(|ws| ws.is_empty());
         let empty_outer_row = self.focused_workspace().is_some_and(|ws| {
@@ -1648,16 +1963,25 @@ impl AppState {
     /// `workspace_edge_wrap` on, a press at the workspace's top/bottom edge moves
     /// the focused window to the adjacent workspace instead of no-oping.
     fn move_window_vertical(&mut self, up: bool) -> IpcResponse {
-        if self.config.behavior.workspace_edge_wrap != WorkspaceEdgeWrap::Off
-            && self.focus_at_vertical_edge(up)
-        {
-            let current = self.active_workspace_idx(self.focused_monitor);
-            if self.config.behavior.workspace_edge_wrap == WorkspaceEdgeWrap::Clamp
-                && ((up && current == 0) || (!up && current == 8))
-            {
-                return IpcResponse::Ok;
+        let edge_move = self.vertical_workspace_move(up);
+        let followed_fullscreen_edge_move = matches!(edge_move, VerticalWorkspaceMove::CrossEdge)
+            && self.config.behavior.follow_window_to_workspace
+            && self.focused_workspace().is_some_and(|ws| {
+                ws.fullscreen_window_id().is_some_and(|hwnd| {
+                    !ws.is_floating(hwnd)
+                        && ws.focused_window() == Some(hwnd)
+                        && self.workspace_move_target() == Some(hwnd)
+                })
+            });
+        if !followed_fullscreen_edge_move {
+            self.exit_fullscreen_if_active();
+        }
+        match edge_move {
+            VerticalWorkspaceMove::CrossEdge => {
+                return self.handle_move_to_workspace_relative(!up);
             }
-            return self.handle_move_to_workspace_relative(!up);
+            VerticalWorkspaceMove::Blocked => return IpcResponse::Ok,
+            VerticalWorkspaceMove::WithinWorkspace => {}
         }
         let move_across_rows = self.config.behavior.move_window_across_rows;
         self.execute_checked_workspace_command(true, move |ws, vw| {
@@ -1680,6 +2004,19 @@ impl AppState {
         })
     }
 
+    fn vertical_workspace_move(&self, up: bool) -> VerticalWorkspaceMove {
+        let mode = self.config.behavior.workspace_edge_wrap;
+        if mode == WorkspaceEdgeWrap::Off || !self.focus_at_vertical_edge(up) {
+            return VerticalWorkspaceMove::WithinWorkspace;
+        }
+        let current = self.active_workspace_idx(self.focused_monitor);
+        if mode == WorkspaceEdgeWrap::Clamp && ((up && current == 0) || (!up && current == 8)) {
+            VerticalWorkspaceMove::Blocked
+        } else {
+            VerticalWorkspaceMove::CrossEdge
+        }
+    }
+
     /// Whether vertical focus/move is pinned at the top (`up = true`) or bottom
     /// (`up = false`) of the focused workspace, so it can't move within it.
     fn focus_at_vertical_edge(&self, up: bool) -> bool {
@@ -1700,9 +2037,9 @@ impl AppState {
         if let Some(select) = cross_selector {
             self.move_column_to_monitor(select, right)
         } else if right {
-            self.move_to_monitor(None, monitor_to_right, "right")
+            self.move_to_monitor(None, monitor_right_of, "right")
         } else {
-            self.move_to_monitor(None, monitor_to_left, "left")
+            self.move_to_monitor(None, monitor_left_of, "left")
         }
     }
 
@@ -1773,7 +2110,7 @@ impl AppState {
                 focused_column: workspace.focused_column_index(),
                 focused_window: workspace.focused_window_index_in_column(),
                 scroll_offset: workspace.scroll_offset(),
-                total_width: workspace.total_width(),
+                total_width: workspace.total_width(self.viewport_width_for(self.focused_monitor)),
                 active_workspace: active_idx as u8 + 1,
                 active_workspace_name,
                 focused_row: workspace.focused_row(),
@@ -2014,6 +2351,29 @@ impl AppState {
         focus_target_monitor: bool,
         focus_target: Option<u64>,
     ) -> IpcResponse {
+        self.switch_workspace_carrying(
+            monitor,
+            index,
+            relative_forward,
+            focus_target_monitor,
+            focus_target,
+            None,
+        )
+    }
+
+    /// Like `switch_workspace_on_monitor`, for a switch that follows a window
+    /// move. `carried` is the source workspace's placements captured before
+    /// the window left, so the outgoing slide starts from the pre-move layout
+    /// instead of a separate hide-and-relayout pass (which flashed the desktop).
+    fn switch_workspace_carrying(
+        &mut self,
+        monitor: MonitorId,
+        index: u8,
+        relative_forward: Option<bool>,
+        focus_target_monitor: bool,
+        focus_target: Option<u64>,
+        carried: Option<Vec<WindowPlacement>>,
+    ) -> IpcResponse {
         self.preserve_deferred_floating_moves();
         let idx = (index - 1) as usize;
         let target_was_focused = monitor == self.focused_monitor;
@@ -2076,15 +2436,16 @@ impl AppState {
         self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
         // Move exit windows offscreen before clearing the transition,
         // so they don't get stranded at intermediate positions.
-        if let Some(ref transition) = self.layout_transition {
-            for wid in transition.exit_rects.keys() {
-                if !self.is_application_fullscreen(*wid) {
-                    #[cfg(not(test))]
-                    if !self.paused {
-                        let _ = leopardwm_platform_win32::move_window_offscreen(*wid);
-                    }
-                }
-            }
+        let mut park_owner_answers = std::collections::HashMap::new();
+        if !self.paused {
+            let interrupted_exits: Vec<u64> = self
+                .layout_transition
+                .as_ref()
+                .into_iter()
+                .flat_map(|transition| transition.exit_rects.keys().copied())
+                .filter(|wid| !self.is_application_fullscreen(*wid))
+                .collect();
+            self.park_workspace_windows_with_cache(&interrupted_exits, &mut park_owner_answers);
         }
         // The slide installed below carries a deferred focus border.
         // Aborting here would paint it before that slide exists.
@@ -2103,15 +2464,16 @@ impl AppState {
             None => -slide_height,
         };
 
-        let mut old_placements = self.workspace_placements(monitor, current_idx);
+        let following_move = carried.is_some();
+        let mut old_placements = match carried {
+            Some(placements) => placements,
+            None => self.workspace_placements(monitor, current_idx),
+        };
 
-        // Overview snapshot mode: grab the outgoing windows NOW, while
-        // they are still on screen, so their cards show a real frame
-        // after they move offscreen below. Skipped otherwise (PrintWindow
-        // per window is not free).
+        // Request best-effort snapshots before the outgoing windows are parked.
         if self.config.overview.render == crate::config::OverviewRender::Snapshot {
             for placement in &old_placements {
-                let _ = leopardwm_platform_win32::snapshot::snapshot_capture(placement.window_id);
+                self.request_overview_snapshot(placement.window_id);
             }
         }
 
@@ -2123,6 +2485,7 @@ impl AppState {
         self.pending_last_window_departure = None;
 
         self.set_active_workspace_with_history(monitor, idx);
+        self.clear_pending_inactive_parks_for_workspace(monitor, idx);
 
         self.rehome_sticky_windows();
 
@@ -2157,6 +2520,7 @@ impl AppState {
         new_placements.retain(|p| {
             !sticky_followers.contains(&p.window_id) && !self.is_application_fullscreen(p.window_id)
         });
+        self.cancel_incoming_snapshots(&new_placements);
 
         let mut start_rects = std::collections::HashMap::new();
         let mut exit_rects = std::collections::HashMap::new();
@@ -2174,19 +2538,27 @@ impl AppState {
             );
         }
 
-        for placement in &old_placements {
+        // Keep the settled vertical targets: an entering window may still be
+        // partly offscreen when its replacement slide starts.
+        let mut outgoing_starts = following_move.then(|| old_placements.clone());
+        if let (Some(starts), Some(transition)) = (&mut outgoing_starts, &self.layout_transition) {
+            Self::interpolate_existing_placements(transition, starts);
+        }
+        for (index, placement) in old_placements.iter().enumerate() {
             if placement.visibility != Visibility::Visible {
                 continue;
             }
-            let rect = placement.rect;
+            let rect = outgoing_starts
+                .as_ref()
+                .map_or(placement.rect, |starts| starts[index].rect);
             start_rects.insert(placement.window_id, rect);
             exit_rects.insert(
                 placement.window_id,
                 leopardwm_core_layout::Rect::new(
                     rect.x,
-                    rect.y - y_offset,
+                    placement.rect.y - y_offset,
                     rect.width,
-                    rect.height,
+                    placement.rect.height,
                 ),
             );
         }
@@ -2197,13 +2569,13 @@ impl AppState {
         // would otherwise move them off-screen, so without this they linger as
         // ghosts on top of the new workspace.
         let animating = !start_rects.is_empty() && !self.reduce_motion;
-        for placement in &old_placements {
-            if !animating || placement.visibility != Visibility::Visible {
-                #[cfg(not(test))]
-                if !self.paused {
-                    let _ = leopardwm_platform_win32::move_window_offscreen(placement.window_id);
-                }
-            }
+        if !self.paused {
+            let leaving_to_park: Vec<u64> = old_placements
+                .iter()
+                .filter(|placement| !animating || placement.visibility != Visibility::Visible)
+                .map(|placement| placement.window_id)
+                .collect();
+            self.park_workspace_windows_with_cache(&leaving_to_park, &mut park_owner_answers);
         }
         if animating {
             let duration = self.config.animation.workspace_switch_duration_ms;
@@ -2220,7 +2592,16 @@ impl AppState {
             self.abort_layout_transition();
         }
 
+        let broadcast_workspace_changed = |state: &Self| {
+            state.broadcast_event(leopardwm_ipc::IpcEvent::WorkspaceChanged {
+                monitor: monitor as i64,
+                old_index: current_idx as u8,
+                new_index: idx as u8,
+                name: state.config.workspaces.name_for(idx),
+            });
+        };
         if let Err(e) = self.apply_layout_before_focus_sync() {
+            broadcast_workspace_changed(self);
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         // Hide the now-inactive workspace's windows from the taskbar (cloak).
@@ -2275,12 +2656,7 @@ impl AppState {
                 });
             }
         }
-        self.broadcast_event(leopardwm_ipc::IpcEvent::WorkspaceChanged {
-            monitor: monitor as i64,
-            old_index: current_idx as u8,
-            new_index: idx as u8,
-            name: self.config.workspaces.name_for(idx),
-        });
+        broadcast_workspace_changed(self);
         info!("Switched to workspace {}", index);
         IpcResponse::Ok
     }
@@ -2317,25 +2693,41 @@ impl AppState {
             return IpcResponse::Ok;
         }
 
-        // Get focused window — prefer the OS-foreground window (previous_focused_hwnd)
-        // so that floating windows can also be moved between workspaces.
-        // Fall back to tiled focus if previous_focused_hwnd is not on this workspace.
-        let focused_hwnd = {
-            let tiled_focus = self.focused_workspace().and_then(|ws| ws.focused_window());
-            let os_focus = self.previous_focused_hwnd.and_then(|hwnd| {
-                self.workspaces
-                    .get(&monitor)
-                    .and_then(|v| v.get(current_idx))
-                    .filter(|ws| ws.contains_window(hwnd))
-                    .map(|_| hwnd)
-            });
-            match os_focus.or(tiled_focus) {
-                Some(hwnd) => hwnd,
-                None => return IpcResponse::Ok,
+        let (focused_hwnd, detached) = if let Some(drag) = self.detached_float_preview() {
+            if drag.source_monitor != monitor || drag.source_workspace_idx != current_idx {
+                return IpcResponse::Ok;
             }
+            let hwnd = drag.hwnd;
+            if leopardwm_platform_win32::is_valid_window(hwnd) {
+                if self.depart_replaced_managed_lifetime(hwnd) {
+                    return IpcResponse::Ok;
+                }
+                if self
+                    .managed_lifetime_tokens
+                    .get(&hwnd)
+                    .copied()
+                    .is_none_or(|token| self.readable_managed_token(hwnd) != Some(token))
+                {
+                    return IpcResponse::Ok;
+                }
+            }
+            let restored = self.cancel_drag_for_workspace_move(hwnd);
+            self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
+            if !restored
+                || !self
+                    .focused_workspace()
+                    .is_some_and(|ws| ws.contains_window(hwnd) && !ws.is_floating(hwnd))
+            {
+                return IpcResponse::Ok;
+            }
+            (hwnd, true)
+        } else if let Some(hwnd) = self.workspace_move_target() {
+            (hwnd, false)
+        } else {
+            return IpcResponse::Ok;
         };
 
-        self.move_window_from_active_workspace(focused_hwnd, index, direction)
+        self.move_window_from_active_workspace(focused_hwnd, index, direction, detached)
     }
 
     fn move_window_from_active_workspace(
@@ -2343,6 +2735,7 @@ impl AppState {
         hwnd: u64,
         index: u8,
         direction: Option<bool>,
+        detached: bool,
     ) -> IpcResponse {
         let monitor = self.focused_monitor;
         let current_idx = self.active_workspace_idx(monitor);
@@ -2351,9 +2744,27 @@ impl AppState {
             && usize::from(index - 1) != current_idx;
         let focus_action = if will_follow {
             MoveFocusAction::DeferToFollow
+        } else if detached {
+            MoveFocusAction::SyncDetached
         } else {
             MoveFocusAction::SyncNow
         };
+        // Cancel any active drag and harvest deferred floating moves before
+        // capturing source placements so a restored or dragged window slides
+        // out from its current position.
+        if will_follow {
+            self.cancel_drag_for_workspace_switch();
+            self.preserve_deferred_floating_moves();
+        }
+        // When following, skip the intermediate "window gone from source"
+        // layout pass; the workspace slide below presents the move in one go.
+        let old_placements = will_follow.then(|| {
+            let mut placements = self.workspace_placements(monitor, current_idx);
+            // The moved window enters from the slide edge like the rest of
+            // the destination, so it is not part of the outgoing set.
+            placements.retain(|p| p.window_id != hwnd);
+            placements
+        });
         let response = self.move_window_to_workspace_with_focus(
             monitor,
             current_idx,
@@ -2370,8 +2781,8 @@ impl AppState {
             self.sync_foreground_window();
             return response;
         }
-        self.prepare_window_focus_for_workspace_switch(monitor, idx, hwnd);
-        self.switch_workspace_on_monitor(monitor, index, direction, false, Some(hwnd))
+        self.prepare_window_focus_for_workspace_switch(monitor, idx, hwnd, false);
+        self.switch_workspace_carrying(monitor, index, direction, false, Some(hwnd), old_placements)
     }
 
     /// Update floating/tiled focus and scroll on `target_idx` so switching to
@@ -2381,6 +2792,7 @@ impl AppState {
         monitor: MonitorId,
         target_idx: usize,
         hwnd: u64,
+        skip_reveal: bool,
     ) {
         let is_floating = self
             .workspaces
@@ -2399,7 +2811,9 @@ impl AppState {
             {
                 let _ = workspace.focus_window(hwnd);
                 workspace.stop_animation();
-                workspace.ensure_focused_visible(viewport_width);
+                if !skip_reveal {
+                    workspace.ensure_focused_visible(viewport_width);
+                }
             }
         }
     }
@@ -2426,6 +2840,10 @@ impl AppState {
         )
     }
 
+    /// When `focus_action` is `MoveFocusAction::DeferToFollow`, moves the
+    /// window in the layout model only: no offscreen park, relayout, or focus
+    /// sync. The caller must follow with a workspace switch that presents the
+    /// result.
     fn move_window_to_workspace_with_focus(
         &mut self,
         monitor: MonitorId,
@@ -2619,13 +3037,63 @@ impl AppState {
             self.move_origins.remove(&focused_hwnd);
         }
 
+        if idx == self.active_workspace_idx(monitor) {
+            if self.config.overview.render == crate::config::OverviewRender::Snapshot {
+                leopardwm_platform_win32::snapshot::snapshot_cancel_pending(focused_hwnd);
+            }
+            self.clear_pending_inactive_parks_for_windows(&[focused_hwnd]);
+        }
+
+        if matches!(focus_action, MoveFocusAction::DeferToFollow) {
+            let viewport_width = self.viewport_width_for(monitor);
+            if let Some(workspace) = self
+                .workspaces
+                .get_mut(&monitor)
+                .and_then(|v| v.get_mut(current_idx))
+            {
+                workspace.stop_animation();
+                workspace.ensure_focused_visible(viewport_width);
+            }
+            info!(
+                "Moved window {} to workspace {} (deferred)",
+                focused_hwnd, index
+            );
+            return IpcResponse::Ok;
+        }
+
         if idx != self.active_workspace_idx(monitor) {
             if self.config.overview.render == crate::config::OverviewRender::Snapshot {
-                let _ = leopardwm_platform_win32::snapshot::snapshot_capture(focused_hwnd);
+                self.request_overview_snapshot(focused_hwnd);
             }
             if !self.is_application_fullscreen(focused_hwnd) {
-                #[cfg(not(test))]
-                let _ = leopardwm_platform_win32::move_window_offscreen(focused_hwnd);
+                let mut park_owner_answers = std::collections::HashMap::new();
+                self.park_workspace_windows_with_cache(&[focused_hwnd], &mut park_owner_answers);
+            }
+        }
+
+        if matches!(focus_action, MoveFocusAction::SyncDetached)
+            && (self.previous_focused_hwnd.is_none()
+                || self.previous_focused_hwnd == Some(focused_hwnd))
+        {
+            let target = self.focused_workspace().and_then(|ws| {
+                ws.focused_visible_window().or_else(|| {
+                    ws.rows()
+                        .iter()
+                        .flat_map(|row| row.columns())
+                        .flat_map(|column| column.windows())
+                        .copied()
+                        .find(|&id| {
+                            id != crate::state::DRAG_PLACEHOLDER_HWND && !ws.is_minimized(id)
+                        })
+                })
+            });
+            if let Some(target) = target {
+                let _ = self.focused_workspace_mut().unwrap().focus_window(target);
+            } else if let Some(target) = self
+                .focused_workspace()
+                .and_then(|ws| self.visible_floating_focus_target(ws, (monitor, current_idx)))
+            {
+                self.previous_focused_hwnd = Some(target);
             }
         }
 
@@ -2645,17 +3113,26 @@ impl AppState {
             }
         }
         let apply_result = match focus_action {
-            MoveFocusAction::SyncNow | MoveFocusAction::DeferToFollow => {
-                self.apply_layout_before_focus_sync()
-            }
+            MoveFocusAction::SyncNow
+            | MoveFocusAction::SyncDetached
+            | MoveFocusAction::DeferToFollow => self.apply_layout_before_focus_sync(),
             MoveFocusAction::Suppress => self.apply_layout(),
         };
         if let Err(e) = apply_result {
             return IpcResponse::error(format!("Failed to apply layout: {}", e));
         }
         self.sync_taskbar_buttons();
-        if matches!(focus_action, MoveFocusAction::SyncNow) {
+        if matches!(
+            focus_action,
+            MoveFocusAction::SyncNow | MoveFocusAction::SyncDetached
+        ) {
             self.sync_foreground_window();
+            if matches!(focus_action, MoveFocusAction::SyncDetached)
+                && self.previous_focused_hwnd.is_none()
+                && !self.selected_workspace_is_genuinely_empty()
+            {
+                self.release_parked_foreground();
+            }
         }
         info!("Moved window {} to workspace {}", focused_hwnd, index);
         IpcResponse::Ok
@@ -2692,6 +3169,12 @@ impl AppState {
             window_ops: Some(crate::diagnostic_snapshot::window_ops_report(
                 leopardwm_platform_win32::window_ops::snapshot(),
             )),
+            motion: Some(leopardwm_ipc::MotionStatus {
+                windows_animations_enabled: self.windows_animations_enabled,
+                on_battery_or_saver: self.on_battery_or_saver,
+                reduce_motion_on_battery: self.config.animation.reduce_motion_on_battery,
+                reduced: self.reduce_motion,
+            }),
         }
     }
 
@@ -2893,6 +3376,7 @@ mod focus_nav_tests {
             IpcCommand::FocusMonitorRight,
             IpcCommand::FocusMonitorUp,
             IpcCommand::FocusMonitorDown,
+            IpcCommand::FocusMonitorNext,
             IpcCommand::MoveWindowToMonitorLeft,
             IpcCommand::MoveWindowToMonitorRight,
             IpcCommand::MoveWindowToMonitorUp,
@@ -3691,10 +4175,10 @@ mod floating_policy_tests {
     #[test]
     fn close_targets_the_focused_floating_window() {
         let mut state = floating_focus_state();
-        assert_eq!(state.close_window_target(), Some(FLOATING));
+        assert_eq!(state.focused_command_target(), Some(FLOATING));
 
         state.previous_focused_hwnd = Some(201);
-        assert_eq!(state.close_window_target(), Some(201));
+        assert_eq!(state.focused_command_target(), Some(201));
     }
 
     #[test]
@@ -4284,5 +4768,583 @@ mod wrap_cycle_tests {
         assert_eq!(ws.columns()[0].width(), 300);
         assert!((ws.columns()[0].height_weights()[0] - 0.3).abs() < 1e-9);
         assert!(ws.is_fullscreen());
+    }
+}
+
+#[cfg(test)]
+mod cursor_warp_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::state::{ApplicationFullscreenState, CursorWarpTarget, TestApplyPlacementsBehavior};
+    use leopardwm_core_layout::Rect;
+    use leopardwm_platform_win32::MonitorInfo;
+    use std::time::Duration;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MotionMode {
+        AnimationsOn,
+        AnimationsOff,
+        ReduceMotion,
+    }
+
+    impl MotionMode {
+        const ALL: [Self; 3] = [Self::AnimationsOn, Self::AnimationsOff, Self::ReduceMotion];
+
+        fn expects_animation(self) -> bool {
+            self == Self::AnimationsOn
+        }
+    }
+
+    fn monitor_info(id: MonitorId, work_area: Rect, is_primary: bool, name: &str) -> MonitorInfo {
+        MonitorInfo {
+            monitor_path: None,
+            id,
+            rect: work_area,
+            work_area,
+            is_primary,
+            device_name: name.to_string(),
+            scale_factor: 1.0,
+        }
+    }
+
+    fn test_state_with_monitors(
+        monitors: Vec<MonitorInfo>,
+        motion: MotionMode,
+        paused: bool,
+    ) -> AppState {
+        let (windows_animations_enabled, on_battery, reduce_on_battery, duration_ms) = match motion
+        {
+            MotionMode::AnimationsOn => (true, false, false, 200),
+            MotionMode::AnimationsOff => (false, false, false, 0),
+            MotionMode::ReduceMotion => (true, true, true, 200),
+        };
+        let reduce_motion = crate::transitions::reduce_motion_enabled(
+            windows_animations_enabled,
+            on_battery,
+            reduce_on_battery,
+        );
+        let mut config = Config::default();
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.outer_gap_top = 0;
+        config.layout.outer_gap_bottom = 0;
+        config.appearance.active_border = false;
+        config.behavior.mouse_follows_focus = true;
+        config.behavior.workspace_edge_wrap = WorkspaceEdgeWrap::Wrap;
+        config.behavior.skip_empty_workspaces = true;
+        config.animation.reduce_motion_on_battery = reduce_on_battery;
+        config.animation.scroll_duration_ms = duration_ms;
+        config.animation.workspace_switch_duration_ms = duration_ms;
+        let monitor_ids: Vec<MonitorId> = monitors.iter().map(|m| m.id).collect();
+        let mut state = AppState::new_with_config(config, monitors);
+        state.paused = paused;
+        state.windows_animations_enabled = windows_animations_enabled;
+        state.reduce_motion = reduce_motion;
+        state.injected_foreground_hwnd = Some(None);
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        for monitor_id in monitor_ids {
+            for ws in state.workspaces.get_mut(&monitor_id).unwrap() {
+                ws.set_reduce_motion(reduce_motion);
+                ws.set_scroll_animation(duration_ms, leopardwm_core_layout::Easing::EaseOut);
+            }
+        }
+        state
+    }
+
+    fn test_state(work_area: Rect, paused: bool) -> AppState {
+        test_state_with_monitors(
+            vec![monitor_info(1, work_area, true, "DISPLAY1")],
+            MotionMode::AnimationsOn,
+            paused,
+        )
+    }
+
+    fn settled_rect_for(state: &AppState, monitor_id: MonitorId, ws_idx: usize, hwnd: u64) -> Rect {
+        let mut ws = state.workspaces[&monitor_id][ws_idx].clone();
+        ws.stop_animation();
+        ws.compute_placements(state.layout_viewport(monitor_id))
+            .into_iter()
+            .find(|p| p.window_id == hwnd && p.visibility == Visibility::Visible)
+            .expect("expected visible placement")
+            .rect
+    }
+
+    fn rect_center(rect: Rect) -> (i32, i32) {
+        (rect.x + rect.width / 2, rect.y + rect.height / 2)
+    }
+
+    fn assert_point_within(point: (i32, i32), bounds: Rect) {
+        let (x, y) = point;
+        assert!(
+            x >= bounds.x
+                && x < bounds.x + bounds.width
+                && y >= bounds.y
+                && y < bounds.y + bounds.height,
+            "point {point:?} escaped bounds {bounds:?}"
+        );
+    }
+
+    fn populate_two_workspace_layout(
+        state: &mut AppState,
+        monitor_id: MonitorId,
+        width: i32,
+        left_id: u64,
+        top_right_id: u64,
+        bottom_right_id: u64,
+        ws2_id: u64,
+    ) {
+        state.ensure_workspace_exists(monitor_id, 1);
+        let half = width / 2;
+        let ws1 = &mut state.workspaces.get_mut(&monitor_id).unwrap()[0];
+        ws1.insert_window(left_id, Some(half)).unwrap();
+        ws1.insert_window(top_right_id, Some(half)).unwrap();
+        ws1.insert_window_in_column(bottom_right_id, 1).unwrap();
+        ws1.set_focus(1, 1).unwrap();
+
+        let ws2 = &mut state.workspaces.get_mut(&monitor_id).unwrap()[1];
+        ws2.insert_window(ws2_id, Some(width)).unwrap();
+    }
+
+    #[test]
+    fn workspace_edge_wrap_warps_to_settled_centers_across_motion_modes_and_directions() {
+        for mode in MotionMode::ALL {
+            for direction in [IpcCommand::FocusDown, IpcCommand::FocusUp] {
+                let mut state = test_state_with_monitors(
+                    vec![monitor_info(
+                        1,
+                        Rect::new(0, 0, 1000, 1000),
+                        true,
+                        "DISPLAY1",
+                    )],
+                    mode,
+                    false,
+                );
+                // Workspace 1: left 50% (101), right 50% stacked 25%/25% (102 top, 103 bottom).
+                // Workspace 2: single full window (201).
+                populate_two_workspace_layout(&mut state, 1, 1000, 101, 102, 103, 201);
+                let ws1_top_right = rect_center(settled_rect_for(&state, 1, 0, 102));
+                let ws1_bottom_right = rect_center(settled_rect_for(&state, 1, 0, 103));
+                let ws2_center = rect_center(settled_rect_for(&state, 1, 1, 201));
+                assert_eq!(ws1_top_right, (750, 250));
+                assert_eq!(ws1_bottom_right, (750, 750));
+                assert_eq!(ws2_center, (500, 500));
+
+                if matches!(direction, IpcCommand::FocusDown) {
+                    state.previous_focused_hwnd = Some(103);
+                    assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 1);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(ws2_center.0, ws2_center.1)],
+                        "mode={mode:?} FocusDown -> ws2"
+                    );
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 0);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(
+                            ws1_bottom_right.0,
+                            ws1_bottom_right.1
+                        )],
+                        "mode={mode:?} FocusDown -> ws1"
+                    );
+                } else {
+                    state.set_active_workspace_with_history(1, 1);
+                    state.previous_focused_hwnd = Some(201);
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 0);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(
+                            ws1_bottom_right.0,
+                            ws1_bottom_right.1
+                        )],
+                        "mode={mode:?} FocusUp -> ws1"
+                    );
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 0);
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(ws1_top_right.0, ws1_top_right.1)],
+                        "mode={mode:?} FocusUp inside ws1"
+                    );
+
+                    state.cursor_warp_targets.clear();
+                    assert_eq!(state.handle_command(IpcCommand::FocusUp), IpcResponse::Ok);
+                    assert_eq!(state.active_workspace_idx(1), 1);
+                    assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                    assert_eq!(
+                        state.cursor_warp_targets,
+                        vec![CursorWarpTarget::Point(ws2_center.0, ws2_center.1)],
+                        "mode={mode:?} FocusUp -> ws2"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focus_right_scroll_warps_to_settled_center_across_motion_modes() {
+        for mode in MotionMode::ALL {
+            let mut state = test_state_with_monitors(
+                vec![monitor_info(
+                    1,
+                    Rect::new(0, 0, 1000, 800),
+                    true,
+                    "DISPLAY1",
+                )],
+                mode,
+                false,
+            );
+            {
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(101, Some(600)).unwrap();
+                ws.insert_window(102, Some(600)).unwrap();
+                ws.insert_window(103, Some(600)).unwrap();
+                ws.set_focus(1, 0).unwrap();
+                ws.set_scroll_offset(200.0);
+            }
+            state.previous_focused_hwnd = Some(102);
+
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusRight),
+                IpcResponse::Ok
+            );
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(ws.is_animating(), mode.expects_animation(), "mode={mode:?}");
+            if mode.expects_animation() {
+                let animated = ws
+                    .compute_placements_animated(state.layout_viewport(1))
+                    .into_iter()
+                    .find(|p| p.window_id == 103)
+                    .unwrap();
+                assert_eq!(animated.visibility, Visibility::OffScreenRight);
+            }
+            let settled = settled_rect_for(&state, 1, 0, 103);
+            assert_eq!(settled, Rect::new(400, 0, 600, 800));
+            let (cx, cy) = rect_center(settled);
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(cx, cy)],
+                "mode={mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_edge_wrap_return_to_floating_warps_to_floating_center_across_motion_modes() {
+        let float_rect = Rect::new(120, 140, 420, 320);
+        let float_center = rect_center(float_rect);
+        for mode in MotionMode::ALL {
+            for direction in [IpcCommand::FocusDown, IpcCommand::FocusUp] {
+                let mut state = test_state_with_monitors(
+                    vec![monitor_info(
+                        1,
+                        Rect::new(0, 0, 1000, 800),
+                        true,
+                        "DISPLAY1",
+                    )],
+                    mode,
+                    false,
+                );
+                state.ensure_workspace_exists(1, 1);
+                {
+                    let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+                    ws1.insert_window(101, Some(500)).unwrap();
+                    ws1.add_floating(199, float_rect).unwrap();
+                }
+                {
+                    let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+                    ws2.insert_window(201, Some(1000)).unwrap();
+                }
+                state.previous_focused_hwnd = Some(199);
+
+                assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
+                assert_eq!(state.active_workspace_idx(1), 1);
+                assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+
+                state.cursor_warp_targets.clear();
+                assert_eq!(state.handle_command(direction.clone()), IpcResponse::Ok);
+                assert_eq!(state.active_workspace_idx(1), 0);
+                assert_eq!(state.layout_transition.is_some(), mode.expects_animation());
+                assert_eq!(state.previous_focused_hwnd, Some(199));
+                assert_eq!(
+                    state.cursor_warp_targets,
+                    vec![CursorWarpTarget::Point(float_center.0, float_center.1)],
+                    "mode={mode:?} direction={direction:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_warp_clamps_partially_offscreen_stacked_and_floating_targets_to_viewport() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+
+        // Partly scrolled stacked column leaves the focused column center outside
+        // the viewport; vertical focus inside the column preserves scroll.
+        let stacked_cases = [
+            // Right edge: col 1 spans [700..1500), raw center of 103 is (1100, 600).
+            (
+                0.0,
+                0,
+                102,
+                IpcCommand::FocusDown,
+                103,
+                (1100, 600),
+                (999, 600),
+            ),
+            // Left edge: col 1 spans [-500..300), raw center of 102 is (-100, 200).
+            (
+                1200.0,
+                1,
+                103,
+                IpcCommand::FocusUp,
+                102,
+                (-100, 200),
+                (0, 200),
+            ),
+        ];
+        for (scroll, start_idx, start_hwnd, cmd, target_hwnd, raw_center, clamped) in stacked_cases
+        {
+            let mut state = test_state(viewport, false);
+            {
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(101, Some(700)).unwrap();
+                ws.insert_window(102, Some(800)).unwrap();
+                ws.insert_window_in_column(103, 1).unwrap();
+                ws.insert_window(104, Some(700)).unwrap();
+                ws.set_focus(1, start_idx).unwrap();
+                ws.set_scroll_offset(scroll);
+            }
+            state.previous_focused_hwnd = Some(start_hwnd);
+
+            assert_eq!(state.handle_command(cmd.clone()), IpcResponse::Ok);
+            let ws = state.focused_workspace().unwrap();
+            assert_eq!(ws.scroll_offset(), scroll, "cmd={cmd:?} should keep scroll");
+            assert_eq!(state.previous_focused_hwnd, Some(target_hwnd));
+            assert_eq!(
+                rect_center(settled_rect_for(&state, 1, 0, target_hwnd)),
+                raw_center
+            );
+            assert_point_within(clamped, viewport);
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(clamped.0, clamped.1)],
+                "cmd={cmd:?} scroll={scroll}"
+            );
+        }
+
+        // Floating windows dragged mostly off the monitor clamp via FocusFloating
+        // and when returning to their workspace via FocusDown.
+        let float_cases = [
+            (Rect::new(700, 600, 800, 600), (1100, 900), (999, 799)),
+            (Rect::new(-500, -400, 800, 600), (-100, -100), (0, 0)),
+        ];
+        for (float_rect, raw_center, clamped) in float_cases {
+            assert_eq!(rect_center(float_rect), raw_center);
+            assert_point_within(clamped, viewport);
+            let mut state = test_state(viewport, false);
+            state.ensure_workspace_exists(1, 1);
+            {
+                let ws1 = &mut state.workspaces.get_mut(&1).unwrap()[0];
+                ws1.insert_window(101, Some(500)).unwrap();
+                ws1.add_floating(199, float_rect).unwrap();
+            }
+            {
+                let ws2 = &mut state.workspaces.get_mut(&1).unwrap()[1];
+                ws2.insert_window(201, Some(1000)).unwrap();
+            }
+            state.previous_focused_hwnd = Some(101);
+
+            assert_eq!(
+                state.handle_command(IpcCommand::FocusFloating),
+                IpcResponse::Ok
+            );
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(clamped.0, clamped.1)],
+                "FocusFloating rect={float_rect:?}"
+            );
+
+            state.cursor_warp_targets.clear();
+            assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+            assert_eq!(state.active_workspace_idx(1), 1);
+
+            state.cursor_warp_targets.clear();
+            assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+            assert_eq!(state.active_workspace_idx(1), 0);
+            assert_eq!(state.previous_focused_hwnd, Some(199));
+            assert_eq!(
+                state.cursor_warp_targets,
+                vec![CursorWarpTarget::Point(clamped.0, clamped.1)],
+                "FocusDown return rect={float_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_warp_skips_noops_and_falls_back_with_bounds() {
+        let viewport = Rect::new(0, 0, 1000, 800);
+
+        // mouse_follows_focus = false records no warp target on focus move.
+        let mut disabled_state = test_state(viewport, false);
+        disabled_state.config.behavior.mouse_follows_focus = false;
+        {
+            let ws = disabled_state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.insert_window(102, Some(500)).unwrap();
+            ws.set_focus(0, 0).unwrap();
+        }
+        disabled_state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            disabled_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(disabled_state.previous_focused_hwnd, Some(102));
+        assert!(disabled_state.cursor_warp_targets.is_empty());
+
+        // Empty destination workspace with skip_empty_workspaces = false records no warp.
+        let mut empty_ws_state = test_state(viewport, false);
+        empty_ws_state.config.behavior.skip_empty_workspaces = false;
+        empty_ws_state.ensure_workspace_exists(1, 1);
+        {
+            let ws1 = &mut empty_ws_state.workspaces.get_mut(&1).unwrap()[0];
+            ws1.insert_window(101, Some(500)).unwrap();
+        }
+        empty_ws_state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            empty_ws_state.handle_command(IpcCommand::FocusDown),
+            IpcResponse::Ok
+        );
+        assert_eq!(empty_ws_state.active_workspace_idx(1), 1);
+        assert_eq!(empty_ws_state.previous_focused_hwnd, None);
+        assert!(empty_ws_state.cursor_warp_targets.is_empty());
+
+        // Paused falls back to bounded live window rect lookup.
+        let mut paused_state = test_state(viewport, true);
+        {
+            let ws = paused_state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.insert_window(102, Some(500)).unwrap();
+            ws.set_focus(0, 0).unwrap();
+        }
+        paused_state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            paused_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            paused_state.cursor_warp_targets,
+            vec![CursorWarpTarget::Window {
+                hwnd: 102,
+                bounds: Some(viewport),
+            }]
+        );
+
+        // No focus movement records no warp target.
+        paused_state.cursor_warp_targets.clear();
+        assert_eq!(
+            paused_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert!(paused_state.cursor_warp_targets.is_empty());
+
+        // Application-fullscreen target falls back to bounded live window rect lookup.
+        let mut fs_state = test_state(viewport, false);
+        {
+            let ws = fs_state.focused_workspace_mut().unwrap();
+            ws.insert_window(101, Some(500)).unwrap();
+            ws.insert_window(102, Some(500)).unwrap();
+            ws.set_focus(0, 0).unwrap();
+        }
+        fs_state.application_fullscreen.insert(
+            102,
+            ApplicationFullscreenState {
+                monitor_id: 1,
+                rect: viewport,
+            },
+        );
+        fs_state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            fs_state.handle_command(IpcCommand::FocusRight),
+            IpcResponse::Ok
+        );
+        assert_eq!(
+            fs_state.cursor_warp_targets,
+            vec![CursorWarpTarget::Window {
+                hwnd: 102,
+                bounds: Some(viewport),
+            }]
+        );
+    }
+
+    #[test]
+    fn cursor_warp_navigates_onto_and_across_negative_coordinate_monitor() {
+        let primary = Rect::new(0, 0, 1000, 1000);
+        let secondary = Rect::new(-1920, 0, 1920, 1080);
+        let mut state = test_state_with_monitors(
+            vec![
+                monitor_info(1, primary, true, "DISPLAY1"),
+                monitor_info(2, secondary, false, "DISPLAY2"),
+            ],
+            MotionMode::AnimationsOn,
+            false,
+        );
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(101, Some(1000))
+            .unwrap();
+        populate_two_workspace_layout(&mut state, 2, 1920, 201, 202, 203, 301);
+        let sec_ws1_bottom_right = rect_center(settled_rect_for(&state, 2, 0, 203));
+        let sec_ws2_center = rect_center(settled_rect_for(&state, 2, 1, 301));
+        assert_eq!(sec_ws1_bottom_right, (-480, 810));
+        assert_eq!(sec_ws2_center, (-960, 540));
+        assert_point_within(sec_ws1_bottom_right, secondary);
+        assert_point_within(sec_ws2_center, secondary);
+
+        state.previous_focused_hwnd = Some(101);
+        assert_eq!(
+            state.handle_command(IpcCommand::FocusMonitorLeft),
+            IpcResponse::Ok
+        );
+        assert_eq!(state.focused_monitor, 2);
+        assert_eq!(state.previous_focused_hwnd, Some(203));
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(
+                sec_ws1_bottom_right.0,
+                sec_ws1_bottom_right.1
+            )]
+        );
+
+        state.cursor_warp_targets.clear();
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(2), 1);
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(sec_ws2_center.0, sec_ws2_center.1)]
+        );
+
+        state.cursor_warp_targets.clear();
+        assert_eq!(state.handle_command(IpcCommand::FocusDown), IpcResponse::Ok);
+        assert_eq!(state.active_workspace_idx(2), 0);
+        assert_eq!(
+            state.cursor_warp_targets,
+            vec![CursorWarpTarget::Point(
+                sec_ws1_bottom_right.0,
+                sec_ws1_bottom_right.1
+            )]
+        );
     }
 }

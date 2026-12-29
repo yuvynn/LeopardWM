@@ -3,7 +3,7 @@ use crate::state::*;
 use std::collections::HashMap;
 use tracing::info;
 
-fn interpolate_rect(
+pub(crate) fn interpolate_rect(
     start: leopardwm_core_layout::Rect,
     target: leopardwm_core_layout::Rect,
     progress: f64,
@@ -81,8 +81,17 @@ impl AppState {
             .as_mut()
             .is_some_and(|transition| !transition.tick(delta_ms));
         if transition_complete {
-            for wid in self.layout_transition_exit_windows_to_park() {
-                let _ = leopardwm_platform_win32::park_window_for_placement(wid);
+            let exit_windows = self.layout_transition_exit_windows_to_park();
+            let (current, _) = self.partition_managed_window_admissions(&exit_windows);
+            leopardwm_platform_win32::park_windows_for_placement(&current);
+            for &(wid, _) in &current {
+                if leopardwm_platform_win32::is_marked_placement_owner(wid)
+                    && leopardwm_platform_win32::pending_async_position(wid)
+                {
+                    self.pending_inactive_workspace_parks.insert(wid);
+                } else {
+                    self.pending_inactive_workspace_parks.remove(&wid);
+                }
             }
             self.complete_layout_transition();
             // The slide is done; cloak any settled off-workspace windows
@@ -168,10 +177,35 @@ impl AppState {
         true
     }
 
+    /// Start a layout transition that animates live windows directly without
+    /// registering DWM ghost thumbnails (e.g., live tiled column reorder,
+    /// where a topmost thumbnail would draw over the OS-dragged window and
+    /// leave a stationary duplicate behind).
+    pub(crate) fn start_layout_transition_without_ghosts(
+        &mut self,
+        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+    ) -> bool {
+        if self.reduce_motion {
+            return false;
+        }
+        let duration = self.config.animation.layout_duration_ms;
+        self.start_layout_transition_inner(start_rects, duration, false);
+        true
+    }
+
     pub(crate) fn start_layout_transition_with_duration(
+        &mut self,
+        start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
+        duration_ms: u64,
+    ) {
+        self.start_layout_transition_inner(start_rects, duration_ms, true);
+    }
+
+    fn start_layout_transition_inner(
         &mut self,
         mut start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
+        allow_ghosts: bool,
     ) {
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
@@ -210,7 +244,7 @@ impl AppState {
         let mut ghosted_wids = std::collections::HashSet::new();
         // No frame animates or lands a ghost while tiling is paused, so a
         // source cloaked now would stay cloaked until tiling resumes.
-        if self.config.behavior.swap_chain_ghost_animation && !self.paused {
+        if allow_ghosts && self.config.behavior.swap_chain_ghost_animation && !self.paused {
             self.register_ghosts_for_transition(&start_rects, &mut ghosted_wids);
         }
 
@@ -229,6 +263,7 @@ impl AppState {
             ghosted_wids,
             suppress_landing_focus_resync: false,
             defer_focus_border,
+            reorder_highlight_start: None,
         });
     }
 
@@ -274,6 +309,7 @@ impl AppState {
             ghosted_wids: std::collections::HashSet::new(),
             suppress_landing_focus_resync: false,
             defer_focus_border: false,
+            reorder_highlight_start: None,
         });
     }
 
@@ -426,10 +462,10 @@ impl AppState {
         self.abort_active_crossfade();
     }
 
-    /// Release every ghost source as tiling pauses. Paused layout application
-    /// is a no-op and animation frames stop, so a source left waiting for a
-    /// confirmed landing would stay cloaked until tiling resumes.
-    pub(crate) fn release_ghost_sources_on_pause(&mut self) {
+    /// Pausing can stop the animation before its normal landing releases
+    /// the Overview placeholder and any cloaked ghost sources.
+    pub(crate) fn release_animation_resources_on_pause(&mut self) {
+        self.finish_overview_focus(false);
         self.abort_active_ghost_transition();
         let pending: Vec<u64> = self
             .ghost_sources_pending_safe_landing
@@ -596,16 +632,24 @@ impl AppState {
         }
     }
 
-    pub(crate) fn apply_transition_interpolation(
+    pub(crate) fn interpolate_existing_placements(
         transition: &LayoutTransition,
-        placements: &mut Vec<leopardwm_core_layout::WindowPlacement>,
+        placements: &mut [leopardwm_core_layout::WindowPlacement],
     ) {
         let t = transition.eased_progress();
-        for p in placements.iter_mut() {
+        for p in placements {
             if let Some(start) = transition.start_rects.get(&p.window_id) {
                 p.rect = interpolate_rect(*start, p.rect, t);
             }
         }
+    }
+
+    pub(crate) fn apply_transition_interpolation(
+        transition: &LayoutTransition,
+        placements: &mut Vec<leopardwm_core_layout::WindowPlacement>,
+    ) {
+        Self::interpolate_existing_placements(transition, placements);
+        let t = transition.eased_progress();
         for (wid, target) in &transition.exit_rects {
             if let Some(start) = transition.start_rects.get(wid) {
                 placements.push(leopardwm_core_layout::WindowPlacement {
@@ -664,8 +708,10 @@ impl AppState {
     }
 
     pub(crate) fn refresh_reduce_motion(&mut self) {
+        let windows_animations_enabled = leopardwm_platform_win32::are_animations_enabled();
+        self.windows_animations_enabled = windows_animations_enabled;
         let should_reduce = reduce_motion_enabled(
-            leopardwm_platform_win32::are_animations_enabled(),
+            windows_animations_enabled,
             self.on_battery_or_saver,
             self.config.animation.reduce_motion_on_battery,
         );

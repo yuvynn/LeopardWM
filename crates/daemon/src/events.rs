@@ -1,6 +1,6 @@
 use leopardwm_platform_win32::overview::OverviewEvent;
 use leopardwm_platform_win32::tab_strip::TabAction;
-use leopardwm_platform_win32::{GestureEvent, HotkeyEvent, Modifiers, WindowEvent};
+use leopardwm_platform_win32::{GestureEvent, HotkeyEvent, Modifiers, MonitorId, WindowEvent};
 use std::collections::BTreeSet;
 use tokio::sync::{broadcast, oneshot};
 
@@ -23,8 +23,14 @@ pub(crate) struct SubscribeStartup {
     pub(crate) receiver: broadcast::Receiver<IpcEvent>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusFollowsMouseTarget {
+    Window(u64, u64),
+    EmptyMonitor(MonitorId),
+}
+
 pub(crate) struct FocusFollowsMouseRequest {
-    pub(crate) window_id: u64,
+    pub(crate) target: FocusFollowsMouseTarget,
     pub(crate) generation: u64,
 }
 
@@ -43,12 +49,14 @@ pub(crate) enum DaemonEvent {
         responder: oneshot::Sender<SubscribeStartup>,
     },
     WindowEvent(WindowEvent),
-    Hotkey(HotkeyEvent),
+    /// A hotkey the keyboard hook matched, the foreground window when it was
+    /// pressed, and the binding generation of the binds that matched it.
+    Hotkey(HotkeyEvent, Option<u64>, u64),
     RecordedHotkey {
         modifiers: Modifiers,
         vk: u32,
     },
-    Gesture(GestureEvent),
+    Gesture(GestureEvent, Option<u64>),
     Tray(tray::TrayEvent),
     Settings(settings::SettingsEvent),
     /// An animation frame was applied by the worker thread.

@@ -37,6 +37,9 @@ pub enum GestureEvent {
     SecondaryScrollDown,
 }
 
+/// A recognized gesture and the foreground window observed at recognition.
+pub type GestureInput = (GestureEvent, Option<u64>);
+
 impl GestureEvent {
     /// Stable capture vocabulary for this event. Avoids `Debug` quotes.
     pub fn as_diag_str(self) -> &'static str {
@@ -439,7 +442,7 @@ static SCROLL_MODIFIER_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::A
 static SECONDARY_SCROLL_MODIFIER_FLAGS: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0x0C); // default: Shift + Win
 
-static GESTURE_SENDER: std::sync::Mutex<Option<mpsc::Sender<GestureEvent>>> =
+static GESTURE_SENDER: std::sync::Mutex<Option<mpsc::Sender<GestureInput>>> =
     std::sync::Mutex::new(None);
 
 static GESTURE_STATE: std::sync::Mutex<Option<GestureAccumState>> = std::sync::Mutex::new(None);
@@ -616,14 +619,14 @@ pub fn set_wheel_swipes(enabled: bool) {
 ///
 /// Returns a handle that must be kept alive to receive gesture events,
 /// and a channel receiver for gesture events.
-pub fn register_gestures() -> Result<(GestureHandle, mpsc::Receiver<GestureEvent>), Win32Error> {
+pub fn register_gestures() -> Result<(GestureHandle, mpsc::Receiver<GestureInput>), Win32Error> {
     register_gestures_with_raw_input(false).map(|(handle, receiver, _)| (handle, receiver))
 }
 
 /// Register gesture detection with optional native Precision Touchpad swipes.
 pub fn register_gestures_with_raw_input(
     raw_input: bool,
-) -> Result<(GestureHandle, mpsc::Receiver<GestureEvent>, Option<String>), Win32Error> {
+) -> Result<(GestureHandle, mpsc::Receiver<GestureInput>, Option<String>), Win32Error> {
     if !GestureHandle::finish_retired_shutdown() {
         return Err(Win32Error::HookInstallFailed(
             "Previous gesture thread is still stopping; registration deferred".to_string(),
@@ -718,6 +721,7 @@ fn start_gesture_thread(raw_input: bool) -> Result<(GestureHandle, Option<String
                     if msg.message == WM_INPUT {
                         if let Some(backend) = raw.as_mut() {
                             if let Some(swipe) = backend.process(&msg) {
+                                let foreground = crate::get_foreground_window();
                                 let event = match swipe {
                                     Swipe::Left => GestureEvent::SwipeLeft,
                                     Swipe::Right => GestureEvent::SwipeRight,
@@ -732,7 +736,7 @@ fn start_gesture_thread(raw_input: bool) -> Result<(GestureHandle, Option<String
                                         source = "raw_input",
                                     );
                                 }
-                                send_gesture_event(event);
+                                send_gesture_event((event, foreground));
                             }
                         }
                     }
@@ -830,7 +834,7 @@ unsafe fn send_win_menu_mask() {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
-fn send_gesture_event(event: GestureEvent) {
+fn send_gesture_event(event: GestureInput) {
     let sender_guard = GESTURE_SENDER.lock().unwrap_or_else(recover_poisoned_mutex);
     if let Some(sender) = sender_guard.as_ref() {
         let _ = sender.send(event);
@@ -971,6 +975,9 @@ unsafe extern "system" fn gesture_mouse_hook_proc(
                     state.engine.win_masked_in_stream = true;
                 }
 
+                let recognized = result
+                    .event
+                    .map(|event| (event, crate::get_foreground_window()));
                 emit_wheel_diagnostics(
                     axis,
                     delta,
@@ -1018,7 +1025,7 @@ unsafe extern "system" fn gesture_mouse_hook_proc(
                         "Wheel gesture suppressed during cooldown"
                     );
                 }
-                if let Some(event) = result.event {
+                if let Some((event, foreground)) = recognized {
                     tracing::debug!(
                         ?event,
                         ?axis,
@@ -1026,7 +1033,7 @@ unsafe extern "system" fn gesture_mouse_hook_proc(
                         hook_flags = mouse_struct.flags,
                         "Wheel gesture emitted"
                     );
-                    send_gesture_event(event);
+                    send_gesture_event((event, foreground));
                 }
                 if result.consume {
                     return windows::Win32::Foundation::LRESULT(1);

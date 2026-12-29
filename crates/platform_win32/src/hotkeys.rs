@@ -61,6 +61,81 @@ static SUSPEND_RESUME_SENDER: std::sync::Mutex<Option<mpsc::Sender<SuspendResume
 /// Unique identifier for a registered hotkey.
 pub type HotkeyId = i32;
 
+/// Side constraints for standard modifier keys on a hotkey binding pattern.
+///
+/// For Ctrl, Shift, and Win: neither bit set means either side matches; setting
+/// left or right restricts to that side alone; setting both requires both sides.
+/// For Alt: `Alt` and `LAlt` both normalize to `alt = true` with neither Alt
+/// side bit set (left Alt only, preserving existing stable IDs); `ralt` alone
+/// means right Alt only; both `lalt` and `ralt` requires both Alt keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ModifierSides {
+    pub lctrl: bool,
+    pub rctrl: bool,
+    pub lalt: bool,
+    pub ralt: bool,
+    pub lshift: bool,
+    pub rshift: bool,
+    pub lwin: bool,
+    pub rwin: bool,
+}
+
+impl ModifierSides {
+    /// Pack the 8 side flags into a byte for stable IDs and deterministic ordering.
+    pub fn bits(self) -> u8 {
+        (self.lctrl as u8)
+            | (self.rctrl as u8) << 1
+            | (self.lalt as u8) << 2
+            | (self.ralt as u8) << 3
+            | (self.lshift as u8) << 4
+            | (self.rshift as u8) << 5
+            | (self.lwin as u8) << 6
+            | (self.rwin as u8) << 7
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.bits() == 0
+    }
+}
+
+/// Physical modifier keys currently held down, sampled independently per side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct HeldModifiers {
+    pub lctrl: bool,
+    pub rctrl: bool,
+    pub lalt: bool,
+    pub ralt: bool,
+    pub lshift: bool,
+    pub rshift: bool,
+    pub lwin: bool,
+    pub rwin: bool,
+    /// F13–F24 held as modifiers. Bit `i` (0..=11) is F13+`i` (vk 0x7C..=0x87).
+    pub fn_mods: u16,
+}
+
+impl HeldModifiers {
+    /// Return a copy with left Ctrl cleared, used for the AltGr retry pass.
+    pub fn without_lctrl(self) -> Self {
+        Self {
+            lctrl: false,
+            ..self
+        }
+    }
+
+    /// Collapse held keys into the generic recorder representation.
+    /// Alt records left Alt only; side-specific constraints are never emitted.
+    pub fn to_generic_modifiers(self) -> Modifiers {
+        Modifiers {
+            ctrl: self.lctrl || self.rctrl,
+            alt: self.lalt,
+            shift: self.lshift || self.rshift,
+            win: self.lwin || self.rwin,
+            fn_mods: self.fn_mods,
+            sides: ModifierSides::default(),
+        }
+    }
+}
+
 /// Keyboard modifiers for hotkeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
@@ -70,6 +145,25 @@ pub struct Modifiers {
     pub win: bool,
     /// F13–F24 held as modifiers. Bit `i` (0..=11) is F13+`i` (vk 0x7C..=0x87).
     pub fn_mods: u16,
+    /// Side-specific constraints (`LCtrl`, `RCtrl`, `RAlt`, `LShift`, `RShift`,
+    /// `LWin`, `RWin`, or `LAlt+RAlt`). Empty for generic bindings and `Alt`/`LAlt`.
+    pub sides: ModifierSides,
+}
+
+fn group_matches(present: bool, req_left: bool, req_right: bool, left: bool, right: bool) -> bool {
+    if !present {
+        return !left && !right;
+    }
+    match (req_left, req_right) {
+        (false, false) => left || right,
+        (true, false) => left && !right,
+        (false, true) => right && !left,
+        (true, true) => left && right,
+    }
+}
+
+fn group_overlaps(a_left: bool, a_right: bool, b_left: bool, b_right: bool) -> bool {
+    (!a_left && !a_right) || (!b_left && !b_right) || (a_left == b_left && a_right == b_right)
 }
 
 /// Map a virtual key in the F13–F24 range (0x7C..=0x87) to its [`Modifiers::fn_mods`]
@@ -89,14 +183,115 @@ impl Modifiers {
         }
     }
 
-    /// Pack Ctrl/Alt/Shift/Win into bits 0–3 and F13–F24 into bits 4–15
-    /// to derive hotkey IDs independent of config iteration order.
+    /// Pack Ctrl/Alt/Shift/Win into bits 0–3, F13–F24 into bits 4–15, and
+    /// side constraints into bits 16–23 to derive hotkey IDs independent of
+    /// config iteration order.
     pub fn bits(&self) -> i32 {
         (self.ctrl as i32)
             | (self.alt as i32) << 1
             | (self.shift as i32) << 2
             | (self.win as i32) << 3
             | (self.fn_mods as i32) << 4
+            | (self.sides.bits() as i32) << 16
+    }
+
+    /// True if this binding pattern uses any side-specific constraint beyond
+    /// generic Ctrl/Shift/Win and left-only Alt/LAlt.
+    pub fn has_side_specific(&self) -> bool {
+        !self.sides.is_empty()
+    }
+
+    /// True if this binding requires right Alt (`RAlt` or `Alt+RAlt`/`LAlt+RAlt`).
+    pub fn requires_ralt(&self) -> bool {
+        self.alt && self.sides.ralt
+    }
+
+    /// Number of side-constrained modifier groups (higher wins when overlapping
+    /// bindings match the same held keys).
+    pub fn specificity(&self) -> u8 {
+        u8::from(self.ctrl && (self.sides.lctrl || self.sides.rctrl))
+            + u8::from(self.alt && (self.sides.lalt || self.sides.ralt))
+            + u8::from(self.shift && (self.sides.lshift || self.sides.rshift))
+            + u8::from(self.win && (self.sides.lwin || self.sides.rwin))
+    }
+
+    /// True if `held` satisfies this binding's exact modifier and side pattern.
+    /// Generic Ctrl/Shift/Win match either or both sides; Alt/LAlt matches left
+    /// Alt only.
+    pub fn matches(&self, held: HeldModifiers) -> bool {
+        if self.fn_mods != held.fn_mods {
+            return false;
+        }
+        let alt_matches = if !self.alt {
+            !held.lalt && !held.ralt
+        } else if self.sides.lalt && self.sides.ralt {
+            held.lalt && held.ralt
+        } else if self.sides.ralt {
+            held.ralt && !held.lalt
+        } else {
+            held.lalt && !held.ralt
+        };
+        alt_matches
+            && group_matches(
+                self.ctrl,
+                self.sides.lctrl,
+                self.sides.rctrl,
+                held.lctrl,
+                held.rctrl,
+            )
+            && group_matches(
+                self.shift,
+                self.sides.lshift,
+                self.sides.rshift,
+                held.lshift,
+                held.rshift,
+            )
+            && group_matches(
+                self.win,
+                self.sides.lwin,
+                self.sides.rwin,
+                held.lwin,
+                held.rwin,
+            )
+    }
+
+    /// True if some physical held-modifier state satisfies both binding patterns.
+    pub fn overlaps(&self, other: &Modifiers) -> bool {
+        if self.fn_mods != other.fn_mods
+            || self.ctrl != other.ctrl
+            || self.alt != other.alt
+            || self.shift != other.shift
+            || self.win != other.win
+        {
+            return false;
+        }
+        let alt_overlaps = if !self.alt {
+            true
+        } else {
+            (self.sides.lalt, self.sides.ralt) == (other.sides.lalt, other.sides.ralt)
+        };
+        alt_overlaps
+            && (!self.ctrl
+                || group_overlaps(
+                    self.sides.lctrl,
+                    self.sides.rctrl,
+                    other.sides.lctrl,
+                    other.sides.rctrl,
+                ))
+            && (!self.shift
+                || group_overlaps(
+                    self.sides.lshift,
+                    self.sides.rshift,
+                    other.sides.lshift,
+                    other.sides.rshift,
+                ))
+            && (!self.win
+                || group_overlaps(
+                    self.sides.lwin,
+                    self.sides.rwin,
+                    other.sides.lwin,
+                    other.sides.rwin,
+                ))
     }
 }
 
@@ -300,6 +495,165 @@ pub fn set_session_end_handler(
     Ok(())
 }
 
+#[cfg(test)]
+use power_setting_test_api::{register_power_setting, unregister_power_setting};
+#[cfg(not(test))]
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification as register_power_setting,
+    UnregisterPowerSettingNotification as unregister_power_setting,
+};
+
+struct PowerSettingRegistrations {
+    handles: [Option<windows::Win32::System::Power::HPOWERNOTIFY>; 2],
+}
+
+impl PowerSettingRegistrations {
+    unsafe fn register(hwnd: HWND) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
+
+        const GUID_ACDC_POWER_SOURCE: windows::core::GUID =
+            windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+        const GUID_POWER_SAVING_STATUS: windows::core::GUID =
+            windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+
+        let recipient = windows::Win32::Foundation::HANDLE(hwnd.0);
+        let register = |guid: &windows::core::GUID, name: &str| match register_power_setting(
+            recipient,
+            guid,
+            REGISTER_NOTIFICATION_FLAGS(0),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!("Failed to register {} notification: {}", name, error);
+                None
+            }
+        };
+        Self {
+            handles: [
+                register(&GUID_ACDC_POWER_SOURCE, "GUID_ACDC_POWER_SOURCE"),
+                register(&GUID_POWER_SAVING_STATUS, "GUID_POWER_SAVING_STATUS"),
+            ],
+        }
+    }
+}
+
+impl Drop for PowerSettingRegistrations {
+    fn drop(&mut self) {
+        for handle in self.handles.iter_mut().filter_map(Option::take) {
+            let _ = unsafe { unregister_power_setting(handle) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod power_setting_test_api {
+    use std::cell::RefCell;
+    use windows::core::{Error, GUID, HRESULT};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
+
+    const SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
+    const SAVER: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+
+    struct Fixture {
+        success: [bool; 2],
+        handles: [isize; 2],
+        requested: Vec<GUID>,
+        unregistered: Vec<isize>,
+    }
+
+    thread_local! {
+        static FIXTURE: RefCell<Option<Fixture>> = const { RefCell::new(None) };
+    }
+
+    pub(super) unsafe fn register_power_setting(
+        recipient: HANDLE,
+        guid: *const GUID,
+        flags: REGISTER_NOTIFICATION_FLAGS,
+    ) -> windows::core::Result<HPOWERNOTIFY> {
+        FIXTURE.with_borrow_mut(|fixture| {
+            let Some(fixture) = fixture.as_mut() else {
+                return RegisterPowerSettingNotification(recipient, guid, flags);
+            };
+            let guid = *guid;
+            fixture.requested.push(guid);
+            let index = if guid == SOURCE {
+                0
+            } else {
+                assert_eq!(guid, SAVER);
+                1
+            };
+            if fixture.success[index] {
+                Ok(HPOWERNOTIFY(fixture.handles[index]))
+            } else {
+                Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))
+            }
+        })
+    }
+
+    pub(super) unsafe fn unregister_power_setting(
+        handle: HPOWERNOTIFY,
+    ) -> windows::core::Result<()> {
+        FIXTURE.with_borrow_mut(|fixture| {
+            if let Some(fixture) = fixture.as_mut() {
+                fixture.unregistered.push(handle.0);
+                Ok(())
+            } else {
+                UnregisterPowerSettingNotification(handle)
+            }
+        })
+    }
+
+    #[test]
+    fn power_notification_registrations_release_each_success_once() {
+        for (cycle, success) in [
+            [true, false],
+            [false, true],
+            [true, true],
+            [false, false],
+            [true, true],
+            [true, false],
+            [false, true],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let handles = [cycle as isize * 2 + 1, cycle as isize * 2 + 2];
+            FIXTURE.with_borrow_mut(|fixture| {
+                *fixture = Some(Fixture {
+                    success,
+                    handles,
+                    requested: Vec::new(),
+                    unregistered: Vec::new(),
+                });
+            });
+
+            let registrations =
+                unsafe { super::PowerSettingRegistrations::register(super::HWND::default()) };
+            FIXTURE.with_borrow(|fixture| {
+                assert!(fixture.as_ref().unwrap().unregistered.is_empty());
+            });
+            drop(registrations);
+
+            let fixture = FIXTURE.with_borrow_mut(|fixture| fixture.take().unwrap());
+            assert_eq!(fixture.requested.len(), 2, "cycle {cycle}");
+            assert!(fixture.requested.contains(&SOURCE), "cycle {cycle}");
+            assert!(fixture.requested.contains(&SAVER), "cycle {cycle}");
+            let expected: Vec<_> = handles
+                .into_iter()
+                .zip(success)
+                .filter_map(|(handle, succeeded)| succeeded.then_some(handle))
+                .collect();
+            let mut actual = fixture.unregistered;
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "cycle {cycle}: {success:?}");
+        }
+    }
+}
+
 /// Create the hidden system-event window and start its message loop.
 ///
 /// The window receives display, work-area, power, and interactive session-end
@@ -379,40 +733,7 @@ pub fn register_system_events() -> Result<SystemEventHandle, Win32Error> {
                 }
             };
 
-            {
-                use windows::Win32::System::Power::RegisterPowerSettingNotification;
-                use windows::Win32::UI::WindowsAndMessaging::REGISTER_NOTIFICATION_FLAGS;
-
-                // GUID_ACDC_POWER_SOURCE — fires on AC/battery/UPS transitions
-                const GUID_ACDC_POWER_SOURCE: windows::core::GUID =
-                    windows::core::GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
-                // GUID_POWER_SAVING_STATUS — fires when power saver toggles
-                const GUID_POWER_SAVING_STATUS: windows::core::GUID =
-                    windows::core::GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
-
-                let handle = windows::Win32::Foundation::HANDLE(hwnd.0);
-                if let Err(e) = RegisterPowerSettingNotification(
-                    handle,
-                    &GUID_ACDC_POWER_SOURCE,
-                    REGISTER_NOTIFICATION_FLAGS(0),
-                ) {
-                    tracing::warn!(
-                        "Failed to register GUID_ACDC_POWER_SOURCE notification: {}",
-                        e
-                    );
-                }
-                if let Err(e) = RegisterPowerSettingNotification(
-                    handle,
-                    &GUID_POWER_SAVING_STATUS,
-                    REGISTER_NOTIFICATION_FLAGS(0),
-                ) {
-                    tracing::warn!(
-                        "Failed to register GUID_POWER_SAVING_STATUS notification: {}",
-                        e
-                    );
-                }
-                tracing::debug!("Registered power setting notifications");
-            }
+            let power_registrations = PowerSettingRegistrations::register(hwnd);
 
             // Send initialization result (hwnd as isize for Send safety)
             let hwnd_raw = hwnd.0 as isize;
@@ -440,6 +761,7 @@ pub fn register_system_events() -> Result<SystemEventHandle, Win32Error> {
                     registration,
                 );
             }
+            drop(power_registrations);
             let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(windows::core::PCWSTR(class_name.as_ptr()), None);
         }
@@ -758,8 +1080,10 @@ pub fn parse_vk(key: &str) -> Option<u32> {
 
 /// Parse a hotkey string like "Win+Shift+H" into modifiers and virtual key code.
 ///
-/// Modifier tokens are Ctrl/Alt/Shift/Win plus F13–F24 (e.g. "F13+H"); F1–F12
-/// are keys only, never modifiers. The final token is always the key.
+/// Modifier tokens are Ctrl/Alt/Shift/Win, side-specific LCtrl/RCtrl/LAlt/RAlt/
+/// LShift/RShift/LWin/RWin (case-insensitive), plus F13–F24 (e.g. "F13+H");
+/// F1–F12 are keys only, never modifiers. `Alt` and `LAlt` both normalize to
+/// left Alt only. The final token is always the key.
 ///
 /// Returns modifiers and virtual key code if valid.
 pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
@@ -773,11 +1097,48 @@ pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
     for part in &parts[..parts.len() - 1] {
         match part.to_uppercase().as_str() {
             "CTRL" | "CONTROL" => modifiers.ctrl = true,
-            "ALT" => modifiers.alt = true,
+            "LCTRL" => {
+                modifiers.ctrl = true;
+                modifiers.sides.lctrl = true;
+            }
+            "RCTRL" => {
+                modifiers.ctrl = true;
+                modifiers.sides.rctrl = true;
+            }
+            "ALT" | "LALT" => {
+                modifiers.alt = true;
+                modifiers.sides.lalt = true;
+            }
+            "RALT" => {
+                modifiers.alt = true;
+                modifiers.sides.ralt = true;
+            }
             "SHIFT" => modifiers.shift = true,
+            "LSHIFT" => {
+                modifiers.shift = true;
+                modifiers.sides.lshift = true;
+            }
+            "RSHIFT" => {
+                modifiers.shift = true;
+                modifiers.sides.rshift = true;
+            }
             "WIN" | "SUPER" | "META" => modifiers.win = true,
+            "LWIN" => {
+                modifiers.win = true;
+                modifiers.sides.lwin = true;
+            }
+            "RWIN" => {
+                modifiers.win = true;
+                modifiers.sides.rwin = true;
+            }
             other => modifiers.fn_mods |= parse_vk(other).and_then(fn_mod_bit)?,
         }
+    }
+
+    // Alt and LAlt are identical (left only) and keep existing stable IDs by
+    // leaving both Alt side bits cleared unless RAlt is also required.
+    if modifiers.sides.lalt && !modifiers.sides.ralt {
+        modifiers.sides.lalt = false;
     }
 
     let key = parts.last()?;
@@ -786,9 +1147,10 @@ pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
     Some((modifiers, vk))
 }
 
-/// Format a hotkey in the canonical form accepted by [`parse_hotkey_string`].
+/// Format a hotkey in the canonical generic form accepted by [`parse_hotkey_string`].
+/// Returns `None` for side-specific modifiers so the recorder stays generic.
 pub fn format_hotkey(modifiers: Modifiers, vk: u32) -> Option<String> {
-    if modifiers.fn_mods & !0x0FFF != 0 {
+    if modifiers.fn_mods & !0x0FFF != 0 || modifiers.has_side_specific() {
         return None;
     }
 
@@ -1333,6 +1695,81 @@ mod tests {
         let (mods, vk) = parse_hotkey_string("F13").unwrap();
         assert_eq!(mods.fn_mods, 0);
         assert_eq!(vk, 0x7C);
+
+        // Side-specific tokens (case-insensitive) and Alt/LAlt equivalence.
+        assert_eq!(parse_hotkey_string("Alt+H"), parse_hotkey_string("lalt+h"));
+        assert_eq!(
+            parse_hotkey_string("Alt+H"),
+            parse_hotkey_string("Alt+LAlt+H")
+        );
+        assert_eq!(
+            parse_hotkey_string("Alt+RAlt+H"),
+            parse_hotkey_string("lalt+ralt+h")
+        );
+        assert_ne!(parse_hotkey_string("Alt+H"), parse_hotkey_string("RAlt+H"));
+        assert_ne!(
+            parse_hotkey_string("RAlt+H"),
+            parse_hotkey_string("Alt+RAlt+H")
+        );
+        assert_eq!(
+            parse_hotkey_string("Ctrl+LCtrl+H"),
+            parse_hotkey_string("lctrl+h")
+        );
+        assert_eq!(
+            parse_hotkey_string("Ctrl+LCtrl+RCtrl+H"),
+            parse_hotkey_string("lctrl+rctrl+h")
+        );
+        let side_bindings = [
+            "lctrl+H",
+            "RCtrl+H",
+            "lctrl+rctrl+H",
+            "ralt+H",
+            "lalt+ralt+H",
+            "LShift+H",
+            "rshift+H",
+            "lwin+H",
+            "RWin+H",
+        ];
+        let mut ids = std::collections::HashSet::new();
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Ctrl+H").unwrap().0,
+            super::vk::H,
+        ));
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Alt+H").unwrap().0,
+            super::vk::H,
+        ));
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Shift+H").unwrap().0,
+            super::vk::H,
+        ));
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Win+H").unwrap().0,
+            super::vk::H,
+        ));
+        for chord in side_bindings {
+            let (parsed, parsed_vk) = parse_hotkey_string(chord).unwrap();
+            assert_eq!(parsed_vk, super::vk::H, "{chord}");
+            assert!(parsed.has_side_specific(), "{chord}");
+            assert!(format_hotkey(parsed, parsed_vk).is_none(), "{chord}");
+            assert!(
+                ids.insert(Hotkey::stable_id(parsed, parsed_vk)),
+                "collision for {chord}"
+            );
+        }
+        assert!(format_hotkey(parse_hotkey_string("LAlt+H").unwrap().0, super::vk::H).is_some());
+        for rejected in [
+            "LControl+H",
+            "RControl+H",
+            "LMeta+H",
+            "RMeta+H",
+            "LSuper+H",
+            "RSuper+H",
+            "LAlt",
+            "RCtrl",
+        ] {
+            assert!(parse_hotkey_string(rejected).is_none(), "{rejected}");
+        }
     }
 
     #[test]

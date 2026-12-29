@@ -4,11 +4,10 @@ use crate::enumeration::{collect_all_top_level_window_ids, get_primary_monitor};
 use crate::placement::apply_placements;
 use crate::types::{PlatformConfig, Win32Error};
 use crate::window_identity::{capture_window_identity, window_identity_matches, WindowIdentity};
-use crate::window_style::reset_window_border_color;
 use crate::MOVE_OFFSCREEN_SENTINEL_COORD;
 use crate::{combine_operation_failures, is_benign_side_effect_error, window_id_to_hwnd};
 use leopardwm_core_layout::{Rect, Visibility, WindowId, WindowPlacement};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -85,17 +84,144 @@ fn move_window_offscreen_with_flags(
     Ok(false)
 }
 
-/// Synchronously move and resize a window to `rect` AND raise it to the
-/// top of the normal (non-topmost) window band. No activation, no async.
-///
-/// Raising matters for a freshly-summoned scratchpad: the focus border
-/// tracks the window at its own z-level, so the window must be above the
-/// previously-focused window for the border to be visible. The move is
-/// synchronous so the window's rect is correct immediately (the async
-/// layout pass would otherwise leave it stale).
-pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error> {
+/// Outcome of [`position_window_with_identity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PositionOutcome {
+    Positioned,
+    DeferredAlreadyMarked,
+    DeferredUnresponsive,
+    SkippedIdentity,
+}
+
+fn submit_offscreen_move_with_identity(
+    window_id: WindowId,
+    hwnd: HWND,
+    identity: WindowIdentity,
+    marked: bool,
+) -> Result<(bool, bool), Win32Error> {
+    if !window_identity_matches(hwnd, identity) {
+        return Ok((false, false));
+    }
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    if marked {
+        let sealed = crate::placement::seal_marked_position_with_identity(
+            hwnd,
+            window_id,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            flags,
+            Some(identity),
+        );
+        return Ok((true, sealed));
+    }
+    crate::window_ops::record_set_window_pos("visibility::move_window_offscreen", hwnd, flags);
+    if !window_identity_matches(hwnd, identity) {
+        return Ok((false, false));
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            MOVE_OFFSCREEN_SENTINEL_COORD,
+            0,
+            0,
+            flags,
+        )
+        .map_err(|e| {
+            Win32Error::SetPositionFailed(format!(
+                "Failed to move window {} offscreen: {}",
+                window_id, e
+            ))
+        })?;
+    }
+    Ok((true, false))
+}
+
+/// Move a window to the off-screen sentinel position only when its handle still
+/// matches `expected_token`. Unresponsive owners are marked and sealed on the
+/// placement mover instead of blocking the caller. Returns `Ok(false)` when
+/// skipped due to an identity mismatch.
+pub fn move_window_offscreen_with_identity(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<bool, Win32Error> {
+    let check = crate::placement::check_and_mark_placement_owner(window_id, expected_token)?;
+    let (identity, marked) = match check {
+        crate::placement::PlacementOwnerCheck::IdentityMismatch => return Ok(false),
+        crate::placement::PlacementOwnerCheck::AlreadyMarked(identity)
+        | crate::placement::PlacementOwnerCheck::JustMarked(identity) => (identity, true),
+        crate::placement::PlacementOwnerCheck::Responsive(identity) => (identity, false),
+    };
     let hwnd = window_id_to_hwnd(window_id)?;
-    crate::placement::note_synchronous_move(window_id);
+    submit_offscreen_move_with_identity(window_id, hwnd, identity, marked)
+        .map(|(matched, _)| matched)
+}
+
+/// Move a batch of windows to the off-screen sentinel position without
+/// changing placement-parked or cloak membership, probing each unmarked owner
+/// GUI thread at most once via `owner_answers`. Unresponsive owners are marked
+/// for the placement mover and sealed with their captured identity instead of
+/// blocking the caller. Returns the window IDs deferred to the placement mover.
+pub fn move_windows_offscreen_with_identity(
+    windows: &[(WindowId, Option<u64>)],
+    owner_answers: &mut HashMap<u32, bool>,
+) -> Vec<WindowId> {
+    let captured = crate::placement::capture_batch_identities(windows);
+    let mut deferred = Vec::new();
+    for (window_id, identity) in captured {
+        let Ok(hwnd) = window_id_to_hwnd(window_id) else {
+            continue;
+        };
+        let Some(marked) = crate::placement::prepare_batch_placement_owner(
+            window_id,
+            hwnd,
+            identity,
+            owner_answers,
+        ) else {
+            continue;
+        };
+        match submit_offscreen_move_with_identity(window_id, hwnd, identity, marked) {
+            Ok((true, true)) => deferred.push(window_id),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("{}", e),
+        }
+    }
+    deferred
+}
+
+/// Move and resize a window to `rect` AND raise it to the top of the normal
+/// (non-topmost) window band without activation.
+///
+/// Raising matters for a freshly-summoned scratchpad: the focus border tracks
+/// the window at its own z-level, so the window must be above the
+/// previously-focused window for the border to be visible. Responsive owners
+/// move synchronously; unresponsive owners are marked and sealed on the
+/// placement mover so the caller does not block.
+pub fn position_window_with_identity(
+    window_id: WindowId,
+    rect: Rect,
+    expected_token: Option<u64>,
+) -> Result<PositionOutcome, Win32Error> {
+    let check = crate::placement::check_and_mark_placement_owner(window_id, expected_token)?;
+    let (identity, outcome) = match check {
+        crate::placement::PlacementOwnerCheck::IdentityMismatch => {
+            return Ok(PositionOutcome::SkippedIdentity);
+        }
+        crate::placement::PlacementOwnerCheck::AlreadyMarked(identity) => {
+            (identity, PositionOutcome::DeferredAlreadyMarked)
+        }
+        crate::placement::PlacementOwnerCheck::JustMarked(identity) => {
+            (identity, PositionOutcome::DeferredUnresponsive)
+        }
+        crate::placement::PlacementOwnerCheck::Responsive(identity) => {
+            (identity, PositionOutcome::Positioned)
+        }
+    };
+    let hwnd = window_id_to_hwnd(window_id)?;
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(PositionOutcome::SkippedIdentity);
+    }
     let frame_refresh = crate::window_style::frame_refresh(window_id, hwnd);
     let flags = SWP_NOACTIVATE
         | if frame_refresh.is_some() {
@@ -103,7 +229,22 @@ pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error
         } else {
             SET_WINDOW_POS_FLAGS(0)
         };
+    if outcome != PositionOutcome::Positioned {
+        crate::placement::seal_marked_rect(
+            hwnd,
+            window_id,
+            rect,
+            flags,
+            frame_refresh,
+            Some(identity),
+        );
+        return Ok(outcome);
+    }
+    crate::placement::note_synchronous_move(window_id);
     crate::window_ops::record_set_window_pos("visibility::position_window", hwnd, flags);
+    if !window_identity_matches(hwnd, identity) {
+        return Ok(PositionOutcome::SkippedIdentity);
+    }
     unsafe {
         SetWindowPos(
             hwnd,
@@ -121,7 +262,14 @@ pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error
     if let Some(mark) = frame_refresh {
         crate::placement::clear_frame_refresh_at_target(window_id, hwnd, mark, rect, flags);
     }
-    Ok(())
+    Ok(PositionOutcome::Positioned)
+}
+
+/// Move and resize a window to `rect` AND raise it to the top of the normal
+/// (non-topmost) window band without activation. Unresponsive owners are
+/// marked and sealed on the placement mover.
+pub fn position_window(window_id: WindowId, rect: Rect) -> Result<(), Win32Error> {
+    position_window_with_identity(window_id, rect, None).map(|_| ())
 }
 
 fn compute_restore_rect_from_offscreen(current_rect: &Rect, work_area: &Rect) -> Rect {
@@ -132,25 +280,27 @@ fn compute_restore_rect_from_offscreen(current_rect: &Rect, work_area: &Rect) ->
     Rect::new(work_area.x, work_area.y, width, height)
 }
 
-fn recovery_work_areas() -> Option<Vec<Rect>> {
+fn recovery_monitor_bounds(
+    context: &str,
+    select: impl Fn(crate::types::MonitorInfo) -> Rect,
+) -> Option<Vec<Rect>> {
     match crate::enumeration::enumerate_monitors() {
-        Ok(monitors) if !monitors.is_empty() => Some(
-            monitors
-                .into_iter()
-                .map(|monitor| monitor.work_area)
-                .collect(),
-        ),
+        Ok(monitors) if !monitors.is_empty() => Some(monitors.into_iter().map(select).collect()),
         Ok(_) => {
             tracing::warn!(
-                "Skipping non-sentinel queued owner recovery: monitor enumeration returned no monitors"
+                "Skipping non-sentinel {context}: monitor enumeration returned no monitors"
             );
             None
         }
         Err(error) => {
-            tracing::warn!(%error, "Skipping non-sentinel queued owner recovery: monitor enumeration failed");
+            tracing::warn!(%error, "Skipping non-sentinel {context}: monitor enumeration failed");
             None
         }
     }
+}
+
+fn recovery_work_areas() -> Option<Vec<Rect>> {
+    recovery_monitor_bounds("queued owner recovery", |monitor| monitor.work_area)
 }
 
 fn queued_target_is_offscreen(target: &Rect, work_areas: Option<&[Rect]>) -> bool {
@@ -296,39 +446,57 @@ impl Drop for RecoveryMove {
     }
 }
 
-fn emergency_marked_move(
-    id: WindowId,
-    restored: Rect,
-    origin: Option<(i32, i32)>,
-    deadline: Instant,
-) {
-    let Some(identity) = window_id_to_hwnd(id).ok().and_then(capture_window_identity) else {
-        return;
-    };
-    emergency_marked_move_with_identity(id, restored, origin, deadline, identity);
-}
-
 fn emergency_marked_move_with_identity(
     id: WindowId,
     restored: Rect,
     origin: Option<(i32, i32)>,
     deadline: Instant,
     identity: WindowIdentity,
-) {
+) -> bool {
+    emergency_move_with_identity(
+        id,
+        RecoveryTarget::Fixed(restored),
+        origin,
+        deadline,
+        identity,
+    )
+}
+
+enum RecoveryTarget {
+    Fixed(Rect),
+    Parked(Rect),
+}
+
+fn recovery_target_rect(hwnd: HWND, target: RecoveryTarget) -> Option<Rect> {
+    match target {
+        RecoveryTarget::Fixed(rect) => Some(rect),
+        RecoveryTarget::Parked(work_area) => parked_rect(hwnd)
+            .map(|current| compute_restore_rect_from_offscreen(&current, &work_area)),
+    }
+}
+
+fn emergency_move_with_identity(
+    id: WindowId,
+    target: RecoveryTarget,
+    origin: Option<(i32, i32)>,
+    deadline: Instant,
+    identity: WindowIdentity,
+) -> bool {
     if Instant::now() >= deadline
         || !RECOVERY_MOVES
             .lock()
             .unwrap_or_else(crate::recover_poisoned_mutex)
             .insert(id)
     {
-        return;
+        return false;
     }
     let in_flight = RecoveryMove(id);
+    let wait_for_move = matches!(target, RecoveryTarget::Fixed(_));
     let (done_tx, done_rx) = mpsc::channel();
     let helper = std::thread::Builder::new()
         .name("window-recovery-move".into())
         .spawn(move || {
-            let _in_flight = in_flight;
+            let in_flight = in_flight;
             let Ok(_dpi) = RecoveryDpiContext::enter() else {
                 return;
             };
@@ -344,12 +512,19 @@ fn emergency_marked_move_with_identity(
                     } else {
                         SET_WINDOW_POS_FLAGS(0)
                     };
+                // The recorder can block, so keep it before the parked read-to-move gap.
                 crate::window_ops::record_set_window_pos(
                     "visibility::emergency_marked_move",
                     hwnd,
                     flags,
                 );
-                if unsafe {
+                if !window_identity_matches(hwnd, identity) {
+                    return;
+                }
+                let Some(restored) = recovery_target_rect(hwnd, target) else {
+                    return;
+                };
+                let result = unsafe {
                     SetWindowPos(
                         hwnd,
                         None,
@@ -359,9 +534,8 @@ fn emergency_marked_move_with_identity(
                         restored.height,
                         flags,
                     )
-                }
-                .is_ok()
-                {
+                };
+                if result.is_ok() {
                     if let Some(mark) = frame_refresh {
                         crate::placement::clear_frame_refresh_at_target(
                             id, hwnd, mark, restored, flags,
@@ -372,12 +546,217 @@ fn emergency_marked_move_with_identity(
                     }
                 }
             }
+            drop(in_flight);
             let _ = done_tx.send(());
         });
-    if helper.is_ok() {
+    if helper.is_ok() && wait_for_move {
         let budget =
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()));
         let _ = done_rx.recv_timeout(budget);
+    }
+    helper.is_ok()
+}
+
+fn parked_rect(hwnd: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let rect = Rect::new(
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    );
+    is_move_offscreen_sentinel_rect(&rect).then_some(rect)
+}
+
+fn is_current_parked_candidate(hwnd: HWND, identity: WindowIdentity) -> bool {
+    window_identity_matches(hwnd, identity) && parked_rect(hwnd).is_some()
+}
+
+fn restore_parked_candidate(
+    id: WindowId,
+    identity: WindowIdentity,
+    work_area: &Rect,
+    deadline: Instant,
+) {
+    let Ok(hwnd) = window_id_to_hwnd(id) else {
+        return;
+    };
+    if !is_current_parked_candidate(hwnd, identity) {
+        return;
+    }
+    emergency_move_with_identity(
+        id,
+        RecoveryTarget::Parked(*work_area),
+        None,
+        deadline,
+        identity,
+    );
+}
+
+/// The outcome of a disposable-process parked-window recovery pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkedRestore {
+    Complete,
+    Incomplete,
+}
+
+/// Restore parked windows before terminating the calling process.
+///
+/// The caller must exit immediately afterwards, including on an incomplete
+/// result. This operation never uses `SWP_ASYNCWINDOWPOS`.
+pub fn restore_parked_windows_before_exit(deadline: Instant) -> ParkedRestore {
+    let Ok(_dpi) = RecoveryDpiContext::enter() else {
+        return ParkedRestore::Incomplete;
+    };
+    let Some(work_area) = emergency_primary_work_area() else {
+        return ParkedRestore::Incomplete;
+    };
+    let collection = collect_all_top_level_window_ids();
+    let mut incomplete = collection.error.is_some();
+    let mut candidates = Vec::new();
+    for id in collection.window_ids {
+        let Ok(hwnd) = window_id_to_hwnd(id) else {
+            continue;
+        };
+        if parked_rect(hwnd).is_some() {
+            if let Some(identity) = capture_window_identity(hwnd) {
+                candidates.push((id, identity));
+            } else {
+                incomplete = true;
+            }
+        }
+    }
+    let cutoff = deadline
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or(deadline);
+    let mut owners: HashMap<u32, VecDeque<_>> = HashMap::new();
+    let mut pending = VecDeque::new();
+    for &(id, identity) in &candidates {
+        let windows = owners.entry(identity.thread_id).or_insert_with(|| {
+            pending.push_back(identity.thread_id);
+            VecDeque::new()
+        });
+        windows.push_back((id, identity));
+    }
+    let mut answered = HashSet::new();
+    let mut moving = HashMap::new();
+    let mut probes: HashMap<u32, mpsc::Receiver<bool>> = HashMap::new();
+    let mut retry_at = HashMap::new();
+    while !pending.is_empty() && Instant::now() < cutoff {
+        let mut progressed = false;
+        for _ in 0..pending.len() {
+            if Instant::now() >= cutoff {
+                break;
+            }
+            let thread_id = pending.pop_front().unwrap();
+            let &(id, identity) = owners[&thread_id].front().unwrap();
+            if let Some(&previous) = moving.get(&thread_id) {
+                if RECOVERY_MOVES
+                    .lock()
+                    .unwrap_or_else(crate::recover_poisoned_mutex)
+                    .contains(&previous)
+                {
+                    pending.push_back(thread_id);
+                    continue;
+                }
+                moving.remove(&thread_id);
+            }
+            let Some(_hwnd) = window_id_to_hwnd(id)
+                .ok()
+                .filter(|&hwnd| is_current_parked_candidate(hwnd, identity))
+            else {
+                owners.get_mut(&thread_id).unwrap().pop_front();
+                if !owners[&thread_id].is_empty() {
+                    pending.push_back(thread_id);
+                }
+                progressed = true;
+                continue;
+            };
+            if !answered.contains(&thread_id) {
+                if let Some(probe) = probes.get(&thread_id) {
+                    match probe.try_recv() {
+                        Ok(true) => {
+                            answered.insert(thread_id);
+                        }
+                        Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                            retry_at.insert(thread_id, Instant::now() + Duration::from_millis(25));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            pending.push_back(thread_id);
+                            continue;
+                        }
+                    }
+                    probes.remove(&thread_id);
+                    progressed = true;
+                } else if retry_at
+                    .get(&thread_id)
+                    .is_none_or(|&at| Instant::now() >= at)
+                {
+                    let timeout = cutoff
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .min(50) as u32;
+                    if timeout > 0 {
+                        let (tx, rx) = mpsc::channel();
+                        if std::thread::Builder::new()
+                            .name("window-recovery-probe".into())
+                            .spawn(move || {
+                                let hwnd = HWND(id as usize as *mut c_void);
+                                let _ = tx
+                                    .send(crate::placement::placement_owner_answers(hwnd, timeout));
+                            })
+                            .is_ok()
+                        {
+                            probes.insert(thread_id, rx);
+                        } else {
+                            retry_at.insert(thread_id, Instant::now() + Duration::from_millis(25));
+                        }
+                        progressed = true;
+                    }
+                }
+                pending.push_back(thread_id);
+                continue;
+            }
+            owners.get_mut(&thread_id).unwrap().pop_front();
+            restore_parked_candidate(id, identity, &work_area, cutoff);
+            moving.insert(thread_id, id);
+            if !owners[&thread_id].is_empty() {
+                pending.push_back(thread_id);
+            }
+            progressed = true;
+        }
+        if !progressed {
+            std::thread::sleep(
+                Duration::from_millis(1).min(cutoff.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+    while Instant::now() < deadline {
+        if RECOVERY_MOVES
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex)
+            .is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    incomplete |= candidates.iter().any(|&(id, identity)| {
+        window_id_to_hwnd(id).ok().is_some_and(|hwnd| {
+            window_identity_matches(hwnd, identity) && parked_rect(hwnd).is_some()
+        })
+    });
+    incomplete |= !RECOVERY_MOVES
+        .lock()
+        .unwrap_or_else(crate::recover_poisoned_mutex)
+        .is_empty();
+    if incomplete {
+        ParkedRestore::Incomplete
+    } else {
+        ParkedRestore::Complete
     }
 }
 
@@ -386,13 +765,17 @@ fn emergency_sentinel_pass(
     work_area: &Rect,
     work_areas: Option<&[Rect]>,
     deadline: std::time::Instant,
-) {
+) -> HashSet<WindowId> {
+    let mut started = HashSet::new();
     for &id in window_ids {
         if crate::placement::is_marked_placement_owner(id) && std::time::Instant::now() >= deadline
         {
             break;
         }
         let Ok(hwnd) = window_id_to_hwnd(id) else {
+            continue;
+        };
+        let Some(identity) = capture_window_identity(hwnd) else {
             continue;
         };
         unsafe {
@@ -428,12 +811,15 @@ fn emergency_sentinel_pass(
                 continue;
             }
             if crate::placement::is_marked_placement_owner(id) {
-                emergency_marked_move(
+                if emergency_marked_move_with_identity(
                     id,
                     restored,
                     owner_wait.then_some((current.x, current.y)),
                     deadline,
-                );
+                    identity,
+                ) {
+                    started.insert(id);
+                }
                 continue;
             }
             let frame_refresh = crate::window_style::frame_refresh(id, hwnd);
@@ -450,6 +836,9 @@ fn emergency_sentinel_pass(
                 hwnd,
                 flags,
             );
+            if !window_identity_matches(hwnd, identity) {
+                continue;
+            }
             if SetWindowPos(
                 hwnd,
                 None,
@@ -476,6 +865,7 @@ fn emergency_sentinel_pass(
             }
         }
     }
+    started
 }
 
 fn emergency_primary_work_area() -> Option<Rect> {
@@ -499,6 +889,35 @@ fn emergency_primary_work_area() -> Option<Rect> {
             work.right - work.left,
             work.bottom - work.top,
         ))
+    }
+}
+
+fn record_maximizebox_outcome(
+    outcome: crate::window_style::EmergencyMaximizeboxOutcome,
+    pending: &HashSet<WindowId>,
+    skipped: &mut HashSet<WindowId>,
+    probed: &mut Vec<(WindowId, Instant, Duration)>,
+    previous_backoff: Option<Duration>,
+) {
+    for id in outcome.skipped {
+        if !pending.contains(&id) {
+            probed.retain(|entry| entry.0 != id);
+            skipped.insert(id);
+        }
+    }
+    for id in outcome.probe_failed {
+        if pending.contains(&id) || skipped.contains(&id) {
+            continue;
+        }
+        let old = probed
+            .iter()
+            .position(|entry| entry.0 == id)
+            .map(|index| probed.remove(index).2);
+        let backoff = old
+            .or(previous_backoff)
+            .map(|delay| (delay * 2).min(Duration::from_millis(1000)))
+            .unwrap_or(Duration::from_millis(150));
+        probed.push((id, Instant::now() + backoff, backoff));
     }
 }
 
@@ -534,22 +953,110 @@ pub fn emergency_restore_windows(window_ids: &[WindowId], deadline: std::time::I
     crate::window_style::emergency_restore_maximizebox(&unmarked, deadline);
     emergency_sentinel_pass(&unmarked, &work_area, work_areas.as_deref(), deadline);
     emergency_sentinel_pass(&marked, &work_area, work_areas.as_deref(), deadline);
-    crate::window_style::emergency_restore_maximizebox(&marked, deadline);
-    emergency_sentinel_pass(&marked, &work_area, work_areas.as_deref(), deadline);
+    let (immediate, pending): (Vec<_>, Vec<_>) = {
+        let moves = RECOVERY_MOVES
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        marked.iter().copied().partition(|id| !moves.contains(id))
+    };
+    let mut pending_maximizebox: HashSet<_> = pending.into_iter().collect();
+    let mut retry_skipped = HashSet::new();
+    let mut retry_probed = Vec::new();
+    if !immediate.is_empty() {
+        record_maximizebox_outcome(
+            crate::window_style::emergency_restore_maximizebox(&immediate, deadline),
+            &pending_maximizebox,
+            &mut retry_skipped,
+            &mut retry_probed,
+            None,
+        );
+    }
+    pending_maximizebox.extend(emergency_sentinel_pass(
+        &marked,
+        &work_area,
+        work_areas.as_deref(),
+        deadline,
+    ));
+    const DISCRETIONARY_RETRY_RESERVE: Duration = Duration::from_millis(120);
     while Instant::now() < deadline {
         let (ready, moving) = {
             let moves = RECOVERY_MOVES
                 .lock()
                 .unwrap_or_else(crate::recover_poisoned_mutex);
-            let ready: Vec<_> = marked
-                .iter()
-                .copied()
-                .filter(|id| !moves.contains(id))
-                .collect();
-            (ready, !moves.is_empty())
+            pending_maximizebox.extend(marked.iter().copied().filter(|id| moves.contains(id)));
+            retry_skipped.retain(|id| !pending_maximizebox.contains(id));
+            retry_probed.retain(|entry| !pending_maximizebox.contains(&entry.0));
+            let mut ready = Vec::new();
+            pending_maximizebox.retain(|id| {
+                if moves.contains(id) {
+                    true
+                } else {
+                    ready.push(*id);
+                    false
+                }
+            });
+            retry_skipped.retain(|id| {
+                if moves.contains(id) {
+                    true
+                } else {
+                    ready.push(*id);
+                    false
+                }
+            });
+            (ready, marked.iter().any(|id| moves.contains(id)))
         };
-        crate::window_style::emergency_restore_maximizebox(&ready, deadline);
-        if !moving {
+        let ran_work = if ready.is_empty() {
+            false
+        } else {
+            let outcome = crate::window_style::emergency_restore_maximizebox(&ready, deadline);
+            let ran_work = outcome.skipped.len() < ready.len();
+            record_maximizebox_outcome(
+                outcome,
+                &pending_maximizebox,
+                &mut retry_skipped,
+                &mut retry_probed,
+                None,
+            );
+            ran_work
+        };
+        if !ran_work && moving {
+            let now = Instant::now();
+            if let Some(index) = retry_probed
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    deadline.saturating_duration_since(now) >= DISCRETIONARY_RETRY_RESERVE
+                        && entry.1 <= now
+                })
+                .min_by_key(|(_, entry)| (entry.2, entry.1))
+                .map(|(index, _)| index)
+            {
+                let (id, _, backoff) = retry_probed.remove(index);
+                record_maximizebox_outcome(
+                    crate::window_style::emergency_restore_maximizebox(&[id], deadline),
+                    &pending_maximizebox,
+                    &mut retry_skipped,
+                    &mut retry_probed,
+                    Some(backoff),
+                );
+            }
+        }
+        if !moving && !retry_probed.is_empty() {
+            retry_probed.sort_by_key(|entry| (entry.2, entry.1));
+            for (id, _, _) in retry_probed.drain(..) {
+                if deadline.saturating_duration_since(Instant::now()) < DISCRETIONARY_RETRY_RESERVE
+                {
+                    break;
+                }
+                let outcome = crate::window_style::emergency_restore_maximizebox(&[id], deadline);
+                for skipped_id in outcome.skipped {
+                    if !pending_maximizebox.contains(&skipped_id) {
+                        retry_skipped.insert(skipped_id);
+                    }
+                }
+            }
+        }
+        if !moving && retry_skipped.is_empty() {
             break;
         }
         std::thread::sleep(
@@ -688,22 +1195,19 @@ where
 /// Returns the number of restored windows or queued restores. If any window restore
 /// fails, this returns an aggregated error after attempting all windows.
 pub fn restore_windows_moved_offscreen(window_ids: &[WindowId]) -> Result<usize, Win32Error> {
-    restore_offscreen_windows(window_ids, None)
+    restore_offscreen_windows(window_ids, false)
 }
 
-/// Restore unmarked windows, uncloak managed state, then restore marked windows.
+/// Restore unmarked windows, uncloak, then restore marked windows.
 /// Counts and aggregated errors follow `restore_windows_moved_offscreen`.
-pub fn restore_windows_moved_offscreen_and_uncloak_managed(
+pub fn restore_windows_moved_offscreen_and_uncloak(
     window_ids: &[WindowId],
-    managed_window_ids: &[WindowId],
 ) -> Result<usize, Win32Error> {
-    restore_offscreen_windows(window_ids, Some(managed_window_ids))
+    restore_offscreen_windows(window_ids, true)
 }
 
-fn restore_offscreen_windows(
-    window_ids: &[WindowId],
-    mut managed_window_ids: Option<&[WindowId]>,
-) -> Result<usize, Win32Error> {
+fn restore_offscreen_windows(window_ids: &[WindowId], uncloak: bool) -> Result<usize, Win32Error> {
+    let mut pending_uncloak = uncloak;
     crate::placement::stop_placement_mover();
     if window_ids.is_empty() {
         return Ok(0);
@@ -717,16 +1221,15 @@ fn restore_offscreen_windows(
         &primary.work_area,
         work_areas.as_deref(),
         |window_id, work_area, work_areas| {
-            if crate::placement::is_marked_placement_owner(window_id) {
-                if let Some(managed_window_ids) = managed_window_ids.take() {
-                    uncloak_managed_window_state(managed_window_ids);
-                }
+            if crate::placement::is_marked_placement_owner(window_id) && pending_uncloak {
+                pending_uncloak = false;
+                crate::dwm_uncloak_all();
             }
             restore_window_if_offscreen_to_work_area(window_id, work_area, work_areas)
         },
     );
-    if let Some(managed_window_ids) = managed_window_ids {
-        uncloak_managed_window_state(managed_window_ids);
+    if pending_uncloak {
+        crate::dwm_uncloak_all();
     }
 
     if !failures.is_empty() {
@@ -739,23 +1242,234 @@ fn restore_offscreen_windows(
     Ok(restored_count)
 }
 
-fn uncloak_managed_window_state(window_ids: &[WindowId]) {
-    crate::dwm_uncloak_all();
-
-    for &wid in window_ids {
-        if wid == 0 {
-            continue;
+fn restore_managed_window_for_orderly_quit(
+    window_id: WindowId,
+    identity: WindowIdentity,
+    work_area: &Rect,
+    monitor_rects: Option<&[Rect]>,
+    owner_answers: &mut HashMap<u32, bool>,
+) -> Result<bool, Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    unsafe {
+        if !window_identity_matches(hwnd, identity) || IsIconic(hwnd).as_bool() {
+            return Ok(false);
         }
-        let _ = reset_window_border_color(wid);
+        let answered = match owner_answers.get(&identity.thread_id).copied() {
+            Some(answered) => answered,
+            None => {
+                let answered = crate::placement::placement_owner_answers(hwnd, 50);
+                if !window_identity_matches(hwnd, identity) {
+                    return Ok(false);
+                }
+                owner_answers.insert(identity.thread_id, answered);
+                answered
+            }
+        };
+        if !window_identity_matches(hwnd, identity) || IsIconic(hwnd).as_bool() {
+            return Ok(false);
+        }
+        // Measure after the probe so geometry changes during the wait do not produce a stale rect.
+        let mut raw_rect = RECT::default();
+        GetWindowRect(hwnd, &mut raw_rect).map_err(|e| {
+            Win32Error::SetPositionFailed(format!(
+                "GetWindowRect failed for window {}: {}",
+                window_id, e
+            ))
+        })?;
+        let current_rect = Rect::new(
+            raw_rect.left,
+            raw_rect.top,
+            raw_rect.right - raw_rect.left,
+            raw_rect.bottom - raw_rect.top,
+        );
+        let current_offscreen = queued_target_is_offscreen(&current_rect, monitor_rects);
+        let owner_wait = crate::placement::owner_wait_target(window_id, &current_rect)
+            .is_some_and(|target| queued_target_is_offscreen(&target, monitor_rects));
+        let pending_offscreen = owner_wait
+            || crate::placement::pending_async_target_rect(window_id, &current_rect)
+                .is_some_and(|target| queued_target_is_offscreen(&target, monitor_rects));
+        let is_marked = crate::placement::is_marked_placement_owner(window_id);
+        let is_parked = crate::placement::is_placement_parked(window_id);
+        let needs_async_guard = pending_offscreen || is_marked || is_parked;
+
+        let (restore_rect, preserve_size, use_async) = if current_offscreen {
+            (
+                compute_restore_rect_from_offscreen(&current_rect, work_area),
+                false,
+                !answered,
+            )
+        } else if !answered || needs_async_guard {
+            // Preserve current location with SWP_NOSIZE behind any pending off-screen
+            // frame even when async submission or park tracking has already cleared.
+            (current_rect, true, true)
+        } else {
+            return Ok(false);
+        };
+
+        if !use_async {
+            crate::placement::note_synchronous_move(window_id);
+        }
+        let frame_refresh = crate::window_style::frame_refresh(window_id, hwnd);
+        let flags = SWP_NOZORDER
+            | SWP_NOACTIVATE
+            | if use_async {
+                SWP_ASYNCWINDOWPOS
+            } else {
+                SET_WINDOW_POS_FLAGS(0)
+            }
+            | if preserve_size {
+                SWP_NOSIZE
+            } else {
+                SET_WINDOW_POS_FLAGS(0)
+            }
+            | if frame_refresh.is_some() {
+                SWP_FRAMECHANGED
+            } else {
+                SET_WINDOW_POS_FLAGS(0)
+            };
+        crate::window_ops::record_set_window_pos("visibility::orderly_quit_restore", hwnd, flags);
+        if let Err(e) = SetWindowPos(
+            hwnd,
+            None,
+            restore_rect.x,
+            restore_rect.y,
+            restore_rect.width,
+            restore_rect.height,
+            flags,
+        ) {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err(Win32Error::WindowNotFound(window_id));
+            }
+            return Err(Win32Error::SetPositionFailed(format!(
+                "Failed to restore managed window {} during orderly quit: {}",
+                window_id, e
+            )));
+        }
+        if let Some(mark) = frame_refresh {
+            crate::placement::clear_frame_refresh_at_target(
+                window_id,
+                hwnd,
+                mark,
+                restore_rect,
+                flags,
+            );
+        }
+        // WM_NULL does not prove older posted frames drained; queue the same final
+        // position after a direct restore when the owner may still apply one.
+        if !use_async && needs_async_guard && window_identity_matches(hwnd, identity) {
+            let guard_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+            crate::window_ops::record_set_window_pos(
+                "visibility::orderly_quit_restore_guard",
+                hwnd,
+                guard_flags,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                restore_rect.x,
+                restore_rect.y,
+                0,
+                0,
+                guard_flags,
+            );
+            if owner_wait {
+                crate::placement::record_queued_owner_position(
+                    window_id,
+                    restore_rect.x,
+                    restore_rect.y,
+                    Some((restore_rect.x, restore_rect.y)),
+                );
+            }
+        } else if use_async && owner_wait {
+            if preserve_size {
+                crate::placement::record_queued_owner_position(
+                    window_id,
+                    restore_rect.x,
+                    restore_rect.y,
+                    Some((current_rect.x, current_rect.y)),
+                );
+            } else {
+                crate::placement::record_queued_owner_rect(
+                    window_id,
+                    &restore_rect,
+                    Some((current_rect.x, current_rect.y)),
+                );
+            }
+        }
+        if window_identity_matches(hwnd, identity) {
+            crate::placement::dwm_uncloak_window(window_id);
+        }
     }
+    Ok(true)
 }
 
-/// Uncloak managed windows, reset border colors, and recover sentinel or queued
+/// Restore managed windows during orderly quit.
+///
+/// Captures admission-checked identities before stopping the mover or probing
+/// owners (at most once per GUI thread per batch). Responsive off-screen
+/// windows are restored directly and, when an older off-screen move may still
+/// be pending, receive a queued guard to the same position. Unresponsive
+/// off-screen windows receive a queued restore only. Visible windows that may
+/// still have a pending off-screen move preserve their position behind it.
+pub fn restore_managed_windows_for_orderly_quit(
+    windows: &[(WindowId, Option<u64>)],
+) -> Result<usize, Win32Error> {
+    let captured = crate::placement::capture_batch_identities(windows);
+    crate::placement::stop_placement_mover();
+    if captured.is_empty() {
+        return Ok(0);
+    }
+
+    let _dpi = RecoveryDpiContext::enter()?;
+    let primary = get_primary_monitor()?;
+    let monitor_rects = recovery_monitor_bounds("orderly-quit restore", |monitor| monitor.rect);
+    let mut owner_answers: HashMap<u32, bool> = HashMap::new();
+    let mut restored_count = 0usize;
+    let mut failures = Vec::new();
+    for (window_id, identity) in captured {
+        match restore_managed_window_for_orderly_quit(
+            window_id,
+            identity,
+            &primary.work_area,
+            monitor_rects.as_deref(),
+            &mut owner_answers,
+        ) {
+            Ok(true) => restored_count += 1,
+            Ok(false) => {}
+            Err(e) if is_benign_side_effect_error(&e) => {
+                tracing::debug!(
+                    "Ignoring benign race during orderly-quit restore for {}: {}",
+                    window_id,
+                    e
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to restore managed window {} during orderly quit: {}",
+                    window_id,
+                    e
+                );
+                failures.push(format!("window {}: {}", window_id, e));
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(combine_operation_failures(
+            "Failed to restore one or more managed windows during orderly quit",
+            failures,
+        ));
+    }
+
+    Ok(restored_count)
+}
+
+/// Uncloak managed windows and recover sentinel or queued
 /// off-screen placements to the primary monitor, best-effort.
 ///
 /// Restore errors are logged rather than returned.
 pub fn uncloak_all_managed_windows(window_ids: &[WindowId]) {
-    uncloak_managed_window_state(window_ids);
+    crate::dwm_uncloak_all();
     if let Err(e) = restore_windows_moved_offscreen(window_ids) {
         tracing::warn!(
             "MoveOffScreen shutdown recovery had one or more failures: {}",
@@ -1081,6 +1795,9 @@ mod tests {
                             failed: true,
                             unreadable: false,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
+                            actual_visible_from_dwm: false,
                         },
                         crate::placement::PlacementLanding {
                             window_id: 20,
@@ -1091,6 +1808,9 @@ mod tests {
                             failed: false,
                             unreadable: true,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
+                            actual_visible_from_dwm: false,
                         },
                     ],
                     ..Default::default()
@@ -1121,6 +1841,9 @@ mod tests {
                         failed: false,
                         unreadable: false,
                         measurement_deferred: false,
+                        submitted_outer_rect: None,
+                        used_frame_insets: None,
+                        actual_visible_from_dwm: false,
                     }],
                     ..Default::default()
                 })
@@ -1177,6 +1900,9 @@ mod tests {
                             failed: true,
                             unreadable: false,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
+                            actual_visible_from_dwm: false,
                         },
                         crate::placement::PlacementLanding {
                             window_id: 50,
@@ -1187,6 +1913,9 @@ mod tests {
                             failed: false,
                             unreadable: true,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
+                            actual_visible_from_dwm: false,
                         },
                     ],
                     ..Default::default()
@@ -1497,7 +2226,87 @@ mod tests {
     }
 
     #[test]
+    fn parked_candidate_skips_changed_position_identity_and_null_handle() {
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "private desktop is required"
+        );
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        fn finish_move(id: WindowId, deadline: Instant) {
+            while RECOVERY_MOVES.lock().unwrap().contains(&id) {
+                assert!(Instant::now() < deadline, "recovery helper did not finish");
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::yield_now();
+            }
+        }
+        let window = OwnedWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                100,
+                100,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let id = window.0 .0 as usize as WindowId;
+        move_window_offscreen(id).unwrap();
+        let identity = capture_window_identity(window.0).unwrap();
+        let target = Rect::new(200, 200, 160, 120);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        position_window(id, Rect::new(333, 333, 160, 120)).unwrap();
+        restore_parked_candidate(id, identity, &target, deadline);
+        finish_move(id, deadline);
+        emergency_move_with_identity(id, RecoveryTarget::Parked(target), None, deadline, identity);
+        finish_move(id, deadline);
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(window.0, &mut rect) }.unwrap();
+        assert_eq!((rect.left, rect.top), (333, 333));
+
+        move_window_offscreen(id).unwrap();
+        let mismatched = WindowIdentity {
+            thread_id: identity.thread_id.wrapping_add(1),
+            ..identity
+        };
+        restore_parked_candidate(id, mismatched, &target, deadline);
+        emergency_marked_move_with_identity(id, target, None, deadline, mismatched);
+        finish_move(id, deadline);
+        assert!(parked_rect(window.0).is_some());
+        restore_parked_candidate(0, identity, &target, deadline);
+        assert!(!RECOVERY_MOVES.lock().unwrap().contains(&0));
+    }
+
+    #[test]
     fn emergency_marked_move_rejects_changed_lifetime_and_moves_matching_identity() {
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "private desktop is required"
+        );
         let _owner_sweep = crate::placement::tests::OWNER_SWEEP
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1563,7 +2372,15 @@ mod tests {
                         identity,
                     );
                 } else {
-                    emergency_marked_move(id, restored, Some((current.x, current.y)), deadline);
+                    let hwnd = window_id_to_hwnd(id).unwrap();
+                    let identity = capture_window_identity(hwnd).unwrap();
+                    emergency_marked_move_with_identity(
+                        id,
+                        restored,
+                        Some((current.x, current.y)),
+                        deadline,
+                        identity,
+                    );
                 }
             });
             while !caller.is_finished() || RECOVERY_MOVES.lock().unwrap().contains(&id) {
@@ -1593,6 +2410,142 @@ mod tests {
                 assert_eq!(
                     crate::placement::owner_wait_target(id, &actual),
                     Some(restored)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn emergency_sentinel_pass_rejects_lifetime_changed_during_owner_probe() {
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "private desktop is required"
+        );
+        let _owner_sweep = crate::placement::tests::OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::cell::Cell;
+        use std::sync::OnceLock;
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassW, MSG, PM_REMOVE, SWP_NOMOVE, WINDOWPOS, WM_NULL, WM_WINDOWPOSCHANGING,
+            WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        thread_local! {
+            static REJECT_MOVE: Cell<bool> = const { Cell::new(false) };
+            static RESTAMP: Cell<bool> = const { Cell::new(false) };
+            static RESTAMPED: Cell<bool> = const { Cell::new(false) };
+        }
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_WINDOWPOSCHANGING && REJECT_MOVE.get() {
+                let position = &mut *(lparam.0 as *mut WINDOWPOS);
+                position.flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
+            if message == WM_NULL && RESTAMP.replace(false) {
+                RESTAMPED.set(
+                    crate::window_identity::stamp_managed_lifetime_token(hwnd.0 as usize as u64)
+                        .is_ok(),
+                );
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        static CLASS: OnceLock<()> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: w!("LeopardWMSentinelLifetimeTest"),
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        });
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let id = self.0 .0 as usize as WindowId;
+                crate::placement::cancel_window_placement_moves(&[id]);
+                crate::placement::clear_suspected_oversize(id);
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let _dpi = RecoveryDpiContext::enter().unwrap();
+        for changed_lifetime in [false, true] {
+            let window = OwnedWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("LeopardWMSentinelLifetimeTest"),
+                    None,
+                    WS_POPUP,
+                    100,
+                    100,
+                    160,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            let id = window.0 .0 as usize as WindowId;
+            move_window_offscreen(id).unwrap();
+            assert!(parked_rect(window.0).is_some());
+            let placement =
+                WindowPlacement::new(id, Rect::new(300, 300, 160, 120), Visibility::Visible, 0, 0);
+            for _ in 0..3 {
+                REJECT_MOVE.set(true);
+                let mut cache = crate::placement::PlacementCache::new();
+                crate::placement::apply_animation_placements(
+                    std::slice::from_ref(&placement),
+                    &PlatformConfig::default(),
+                    &mut cache,
+                    &HashSet::new(),
+                )
+                .unwrap();
+                REJECT_MOVE.set(false);
+                while crate::placement::pending_async_position(id) {
+                    std::thread::yield_now();
+                }
+                if crate::placement::is_marked_placement_owner(id) {
+                    break;
+                }
+            }
+            assert!(crate::placement::is_marked_placement_owner(id));
+            assert!(parked_rect(window.0).is_some());
+            crate::window_identity::stamp_managed_lifetime_token(id).unwrap();
+            RESTAMPED.set(false);
+            RESTAMP.set(changed_lifetime);
+            let work_area = Rect::new(200, 220, 800, 600);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            emergency_sentinel_pass(&[id], &work_area, None, deadline);
+            while RECOVERY_MOVES.lock().unwrap().contains(&id) {
+                assert!(Instant::now() < deadline, "recovery helper did not finish");
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::yield_now();
+            }
+            if changed_lifetime {
+                assert!(RESTAMPED.get(), "owner probe must change the lifetime");
+                assert!(
+                    parked_rect(window.0).is_some(),
+                    "a changed lifetime must remain parked"
+                );
+            } else {
+                assert!(
+                    parked_rect(window.0).is_none(),
+                    "the same window must be restored"
                 );
             }
         }

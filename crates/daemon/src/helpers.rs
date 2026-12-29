@@ -53,6 +53,32 @@ pub(crate) fn taskbar_button_action(
     }
 }
 
+/// Scaled tab strip geometry where `height + gap == reserve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScaledTabStrip {
+    pub height: i32,
+    pub gap: i32,
+    pub reserve: i32,
+}
+
+/// Derive the scaled strip gap from the rounded reserve so separate rounding
+/// cannot push the strip top above the row top at fractional DPI scales.
+pub(crate) fn scale_tab_strip(
+    tab_strip_height: u32,
+    gap: i32,
+    scale_factor: f64,
+) -> ScaledTabStrip {
+    let raw_height = tab_strip_height.min(i32::MAX as u32) as i32;
+    let raw_reserve = raw_height.saturating_add(gap.max(0));
+    let reserve = scale_px(raw_reserve, scale_factor).max(0);
+    let height = scale_px(raw_height, scale_factor).clamp(0, reserve);
+    ScaledTabStrip {
+        height,
+        gap: reserve - height,
+        reserve,
+    }
+}
+
 /// Config distances are logical pixels (96 DPI); workspace distances are
 /// scaled for the monitor.
 pub(crate) struct ScaledLayoutParams {
@@ -89,8 +115,8 @@ impl ScaledLayoutParams {
         // active tab — same spacing as between adjacent columns and
         // within a Vertical column. Reusing `layout.gap` keeps the
         // visual rhythm consistent across the workspace.
-        let strip_with_gap = appearance.tab_strip_height as i32 + layout.gap.max(0);
-        let tab_strip_reserve_px = scale_px(strip_with_gap, scale_factor);
+        let tab_strip_reserve_px =
+            scale_tab_strip(appearance.tab_strip_height, layout.gap, scale_factor).reserve;
 
         let base = viewport_width
             .saturating_sub(outer_gap_left.max(0))
@@ -244,6 +270,8 @@ impl AppState {
                 let old_gap = workspace.gap();
                 let (old_ol, old_or, _, _) = workspace.outer_gaps();
                 let old_center_columns = workspace.center_columns();
+                let full_width_changed = workspace.single_column_full_width()
+                    != self.config.layout.single_column_full_width;
                 let new_center_columns = self.config.layout.center_columns.center_columns.into();
                 let leaving_column_centering = old_center_columns != CenterColumns::Off
                     && new_center_columns == CenterColumns::Off;
@@ -257,6 +285,7 @@ impl AppState {
                 workspace.set_centering_mode(self.config.layout.centering_mode.into());
                 workspace.set_center_past_edges(self.config.layout.center_past_edges);
                 workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
+                workspace.set_single_column_full_width(self.config.layout.single_column_full_width);
                 if !leaving_column_centering {
                     workspace.set_center_columns(new_center_columns);
                 }
@@ -276,7 +305,15 @@ impl AppState {
                     workspace.reconcile_scroll_bounds(viewport_width);
                 }
 
-                workspace.ensure_focused_visible_animated(viewport_width);
+                if full_width_changed {
+                    workspace.stop_animation();
+                    workspace.reconcile_scroll_bounds(viewport_width);
+                    for row_idx in 0..workspace.rows().len() {
+                        workspace.ensure_focused_visible_for_row(row_idx, viewport_width);
+                    }
+                } else {
+                    workspace.ensure_focused_visible_animated(viewport_width);
+                }
             }
         }
 
@@ -751,6 +788,7 @@ impl AppState {
                     .is_some_and(|drag| drag.is_tiled && drag.hwnd == *hwnd)
                 || crate::managed_lifetime::is_stashed_scratchpad(self.scratchpad, *hwnd);
             if !still_managed {
+                leopardwm_platform_win32::snapshot::snapshot_remove(*hwnd);
                 leopardwm_platform_win32::forget_stale_frame_refresh(*hwnd);
             }
             still_managed
@@ -1007,7 +1045,7 @@ impl AppState {
         } else {
             // Floats come down before pausing touches any window.
             self.demote_all_floating_topmost("paused");
-            self.release_ghost_sources_on_pause();
+            self.release_animation_resources_on_pause();
         }
         self.paused = !was_paused;
         info!(

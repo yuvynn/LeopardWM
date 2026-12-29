@@ -19,6 +19,15 @@ pub(crate) struct LeftInsertFocusRevealGuard {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingUnresponsiveFocus {
+    pub(crate) window_id: u64,
+    pub(crate) token: Option<u64>,
+    pub(crate) scratchpad_summon: bool,
+    pub(crate) observed_foreground: Option<u64>,
+    pub(crate) probe_hwnd: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DragPreviewMode {
     None,
     Body,
@@ -43,6 +52,7 @@ pub(crate) struct DragState {
     pub(crate) current_column_index: usize,
     pub(crate) last_drop_target: Option<DropTarget>,
     pub(crate) last_hint_update: Option<std::time::Instant>,
+    pub(crate) preview_reorders: Option<bool>,
     /// Whether the tiled window was detached from its source during drag.
     pub(crate) removed_from_source: bool,
     pub(crate) preview_mode: DragPreviewMode,
@@ -60,11 +70,13 @@ pub(crate) struct DragState {
     pub(crate) source_column_snapshot: Option<leopardwm_core_layout::Column>,
     pub(crate) source_fallback_tab: Option<u64>,
     pub(crate) source_maximized_column: Option<(leopardwm_core_layout::MaximizedColumnState, i32)>,
+    pub(crate) source_single_column_manual: bool,
     /// Left neighbor of a detached single-window source column.
     pub(crate) source_left_neighbor: Option<u64>,
     /// Column width of the dragged window at drag start, used to preserve
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,
+    pub(crate) reorder_highlight_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +141,7 @@ pub(crate) const MIN_SET_WIDTH_FRACTION: f64 = 0.1;
 pub(crate) const MAX_SET_WIDTH_FRACTION: f64 = 1.0;
 /// Sentinel window ID used as a placeholder during drag to reserve space in the
 /// target column without moving the real window.
-pub(crate) const DRAG_PLACEHOLDER_HWND: u64 = u64::MAX;
+pub(crate) const DRAG_PLACEHOLDER_HWND: u64 = leopardwm_core_layout::PREVIEW_WINDOW_ID;
 
 /// Allow transient all-core CPU pressure without pausing tiling; 5s also matches
 /// Windows' approximate hung-app timeout.
@@ -287,6 +299,13 @@ pub(crate) struct WindowMoveRecheckAttempt {
     pub(crate) gave_up: bool,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorWarpTarget {
+    Point(i32, i32),
+    Window { hwnd: u64, bounds: Option<Rect> },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ApplicationFullscreenState {
     pub(crate) monitor_id: MonitorId,
@@ -336,6 +355,10 @@ pub(crate) struct LayoutTransition {
     /// slide completes. Focus-follow switches leave this false so adoption
     /// can show the replacement immediately and later frames can track it.
     pub(crate) defer_focus_border: bool,
+    /// Start rect for the live column-reorder highlight when switching from a
+    /// merge preview, so a stacked source column does not stretch the union
+    /// across source and target columns on the first frame.
+    pub(crate) reorder_highlight_start: Option<Rect>,
 }
 
 /// Owns a registered DWM thumbnail handle for a single window across a
@@ -461,6 +484,12 @@ pub(crate) struct AppState {
     pub(crate) config: Config,
     pub(crate) compiled_rules: Vec<config::CompiledWindowRule>,
     pub(crate) scratchpad: Option<ScratchpadState>,
+    /// Hidden scratchpad window whose off-screen park was deferred and has not
+    /// yet been confirmed at the sentinel position.
+    pub(crate) pending_hidden_scratchpad_park: Option<u64>,
+    /// Inactive-workspace windows whose off-screen park was deferred to the
+    /// placement mover and has not yet been confirmed at the sentinel position.
+    pub(crate) pending_inactive_workspace_parks: HashSet<u64>,
     /// Windows pinned visible on every workspace. A sticky window is kept
     /// floating and re-homed to the active workspace on each switch.
     /// Session-scoped (HWND-keyed, not persisted across restart).
@@ -480,6 +509,8 @@ pub(crate) struct AppState {
     /// Suppresses delayed focus notifications for the exact window left by a
     /// successful workspace switch whose destination has no visible focus.
     pub(crate) pending_workspace_switch_focus: Option<PendingWorkspaceSwitchFocus>,
+    /// Single deferred focus target skipped while its owner did not answer.
+    pub(crate) pending_unresponsive_focus: Option<PendingUnresponsiveFocus>,
     /// Suppresses an attributable replacement activation after the focused
     /// monitor's selected workspace becomes genuinely empty. Distinct from
     /// `pending_workspace_switch_focus`.
@@ -503,6 +534,8 @@ pub(crate) struct AppState {
     pub(crate) border_frame: Option<leopardwm_platform_win32::border::BorderFrame>,
     pub(crate) focus_placeholder:
         Option<leopardwm_platform_win32::focus_placeholder::FocusPlaceholder>,
+    /// Only an Overview reveal borrows the placeholder until animation landing.
+    pub(crate) overview_focus_pending: bool,
     #[cfg(test)]
     pub(crate) border_hide_count: AtomicUsize,
     #[cfg(test)]
@@ -612,6 +645,7 @@ pub(crate) struct AppState {
     pub(crate) moved_or_resized_suppression: HashMap<u64, std::time::Instant>,
     pub(crate) deferred_moved_or_resized: HashSet<u64>,
     pub(crate) deferred_physical_landings: HashSet<u64>,
+    pub(crate) skip_orderly_quit_recovery: bool,
     pub(crate) size_ignored_windows: HashSet<u64>,
     pub(crate) shell_cloaked_at_admission: HashMap<u64, std::time::Instant>,
     pub(crate) window_move_recheck_attempts: HashMap<u64, WindowMoveRecheckAttempt>,
@@ -724,6 +758,8 @@ pub(crate) struct AppState {
     /// Lightweight daemon-side mirror — the platform-layer global static is
     /// the authoritative recovery set.
     pub(crate) snap_disabled_hwnds: HashSet<u64>,
+    /// Windows animation effects setting as last applied by `refresh_reduce_motion`.
+    pub(crate) windows_animations_enabled: bool,
     pub(crate) on_battery_or_saver: bool,
     /// Skip animations when accessibility disables them, or on battery/power
     /// saver when `animation.reduce_motion_on_battery` is enabled.
@@ -790,6 +826,12 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) injected_foreground_hwnd: Option<Option<u64>>,
     #[cfg(test)]
+    pub(crate) layout_apply_count: usize,
+    #[cfg(test)]
+    pub(crate) foreground_sync_targets: Vec<Option<u64>>,
+    #[cfg(test)]
+    pub(crate) cursor_warp_targets: Vec<CursorWarpTarget>,
+    #[cfg(test)]
     pub(crate) foreground_release_requests: Vec<(u64, Rect)>,
     #[cfg(test)]
     pub(crate) injected_foreground_is_valid: Option<bool>,
@@ -799,6 +841,8 @@ pub(crate) struct AppState {
     pub(crate) injected_lifetime_tokens: HashMap<u64, u64>,
     #[cfg(test)]
     pub(crate) injected_managed_tokens: HashMap<u64, u64>,
+    #[cfg(test)]
+    pub(crate) injected_managed_gone_after_reads: std::cell::Cell<Option<(u64, usize)>>,
     #[cfg(test)]
     pub(crate) injected_live_hwnds: HashSet<u64>,
     #[cfg(test)]
@@ -1052,9 +1096,40 @@ impl AppState {
         config
     }
 
-    pub(crate) fn new_with_config(config: Config, monitors: Vec<MonitorInfo>) -> Self {
+    fn build_initial_workspace(
+        config: &Config,
+        monitor: &MonitorInfo,
+        initial_reduce_motion: bool,
+    ) -> Workspace {
         use crate::helpers::ScaledLayoutParams;
 
+        let params = ScaledLayoutParams::from_config(
+            &config.layout,
+            &config.appearance,
+            monitor.scale_factor,
+            monitor.work_area.width,
+            monitor.is_primary,
+        );
+        let mut workspace = Workspace::with_directional_gaps(
+            params.gap,
+            params.outer_gap_left,
+            params.outer_gap_right,
+            params.outer_gap_top,
+            params.outer_gap_bottom,
+        );
+        params.apply_to(&mut workspace, 0);
+        workspace.set_centering_mode(config.layout.centering_mode.into());
+        workspace.set_center_past_edges(config.layout.center_past_edges);
+        workspace.set_fit_unfocused(config.layout.fit_unfocused);
+        workspace.set_single_column_full_width(config.layout.single_column_full_width);
+        workspace.set_center_columns(config.layout.center_columns.center_columns.into());
+        workspace.set_reduce_motion(initial_reduce_motion);
+        workspace
+            .set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
+        workspace
+    }
+
+    pub(crate) fn new_with_config(config: Config, monitors: Vec<MonitorInfo>) -> Self {
         let animations_enabled = leopardwm_platform_win32::are_animations_enabled();
         let on_battery_or_saver = leopardwm_platform_win32::is_on_battery_or_power_saver();
         let initial_reduce_motion = crate::transitions::reduce_motion_enabled(
@@ -1068,28 +1143,7 @@ impl AppState {
         let mut focused_monitor = 0;
 
         for monitor in monitors {
-            let params = ScaledLayoutParams::from_config(
-                &config.layout,
-                &config.appearance,
-                monitor.scale_factor,
-                monitor.work_area.width,
-                monitor.is_primary,
-            );
-            let mut workspace = Workspace::with_directional_gaps(
-                params.gap,
-                params.outer_gap_left,
-                params.outer_gap_right,
-                params.outer_gap_top,
-                params.outer_gap_bottom,
-            );
-            params.apply_to(&mut workspace, 0);
-            workspace.set_centering_mode(config.layout.centering_mode.into());
-            workspace.set_center_past_edges(config.layout.center_past_edges);
-            workspace.set_fit_unfocused(config.layout.fit_unfocused);
-            workspace.set_center_columns(config.layout.center_columns.center_columns.into());
-            workspace.set_reduce_motion(initial_reduce_motion);
-            workspace
-                .set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
+            let workspace = Self::build_initial_workspace(&config, &monitor, initial_reduce_motion);
 
             if monitor.is_primary {
                 focused_monitor = monitor.id;
@@ -1106,8 +1160,6 @@ impl AppState {
             }
         }
 
-        let platform_config = PlatformConfig::default();
-
         let compiled_rules = config.compile_window_rules();
 
         Self {
@@ -1117,16 +1169,19 @@ impl AppState {
             floating_focus: HashMap::new(),
             monitors: monitor_map,
             focused_monitor,
-            platform_config,
+            platform_config: PlatformConfig::default(),
             config,
             compiled_rules,
             scratchpad: None,
+            pending_hidden_scratchpad_park: None,
+            pending_inactive_workspace_parks: HashSet::new(),
             sticky_windows: HashSet::new(),
             pending_sticky_refocus: None,
             pending_suppress_landing_focus_resync: false,
             previous_focused_hwnd: None,
             focus_follows_mouse_generation: 0,
             pending_workspace_switch_focus: None,
+            pending_unresponsive_focus: None,
             pending_last_window_departure: None,
             recently_restored_managed_windows: HashMap::new(),
             last_broadcast_focused: None,
@@ -1139,6 +1194,7 @@ impl AppState {
                 leopardwm_platform_win32::border::BorderFrame::new().ok()
             },
             focus_placeholder: None,
+            overview_focus_pending: false,
             #[cfg(test)]
             border_hide_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1196,6 +1252,7 @@ impl AppState {
             moved_or_resized_suppression: HashMap::new(),
             deferred_moved_or_resized: HashSet::new(),
             deferred_physical_landings: HashSet::new(),
+            skip_orderly_quit_recovery: false,
             size_ignored_windows: HashSet::new(),
             shell_cloaked_at_admission: HashMap::new(),
             window_move_recheck_attempts: HashMap::new(),
@@ -1247,6 +1304,7 @@ impl AppState {
             post_admission_maximize_restore_eligible: HashMap::new(),
             window_last_maximized_at: HashMap::new(),
             snap_disabled_hwnds: HashSet::new(),
+            windows_animations_enabled: animations_enabled,
             on_battery_or_saver,
             reduce_motion: initial_reduce_motion,
             high_contrast: leopardwm_platform_win32::is_high_contrast_enabled(),
@@ -1269,6 +1327,12 @@ impl AppState {
             #[cfg(test)]
             injected_foreground_hwnd: None,
             #[cfg(test)]
+            layout_apply_count: 0,
+            #[cfg(test)]
+            foreground_sync_targets: Vec::new(),
+            #[cfg(test)]
+            cursor_warp_targets: Vec::new(),
+            #[cfg(test)]
             foreground_release_requests: Vec::new(),
             #[cfg(test)]
             injected_foreground_is_valid: None,
@@ -1278,6 +1342,8 @@ impl AppState {
             injected_lifetime_tokens: HashMap::new(),
             #[cfg(test)]
             injected_managed_tokens: HashMap::new(),
+            #[cfg(test)]
+            injected_managed_gone_after_reads: std::cell::Cell::new(None),
             #[cfg(test)]
             injected_live_hwnds: HashSet::new(),
             #[cfg(test)]
@@ -1461,6 +1527,7 @@ impl AppState {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.focused_monitor.hash(&mut hasher);
         let ws_idx = self.active_workspace_idx(self.focused_monitor);
+        let viewport_width = self.viewport_width_for(self.focused_monitor);
         ws_idx.hash(&mut hasher);
         if let Some(ws) = self
             .workspaces
@@ -1474,7 +1541,8 @@ impl AppState {
                 row.focused_column().hash(&mut hasher);
                 row.columns().len().hash(&mut hasher);
                 for col in row.columns() {
-                    ws.effective_column_width(col).hash(&mut hasher);
+                    ws.effective_column_width(row_idx, col, viewport_width)
+                        .hash(&mut hasher);
                     col.windows().len().hash(&mut hasher);
                     for &w in col.windows() {
                         w.hash(&mut hasher);
@@ -1506,13 +1574,15 @@ impl AppState {
     /// Build the row summary list for a `LayoutChanged` event or `WorkspaceState` query payload.
     pub(crate) fn focused_layout_rows(&self) -> Vec<leopardwm_ipc::RowSummary> {
         let ws_idx = self.active_workspace_idx(self.focused_monitor);
+        let viewport_width = self.viewport_width_for(self.focused_monitor);
         self.workspaces
             .get(&self.focused_monitor)
             .and_then(|list| list.get(ws_idx))
             .map(|ws| {
                 ws.rows()
                     .iter()
-                    .map(|row| leopardwm_ipc::RowSummary {
+                    .enumerate()
+                    .map(|(row_idx, row)| leopardwm_ipc::RowSummary {
                         focused_column: if row.is_empty() {
                             None
                         } else {
@@ -1524,7 +1594,7 @@ impl AppState {
                             .iter()
                             .map(|col| leopardwm_ipc::ColumnSummary {
                                 window_ids: col.windows().to_vec(),
-                                width_px: ws.effective_column_width(col),
+                                width_px: ws.effective_column_width(row_idx, col, viewport_width),
                                 height_weights: col.height_weights().to_vec(),
                                 mode: match col.mode() {
                                     leopardwm_core_layout::ColumnMode::Vertical => {
@@ -1547,6 +1617,7 @@ impl AppState {
     /// Build the column summary list for a `LayoutChanged` event payload.
     pub(crate) fn focused_layout_columns(&self) -> Vec<leopardwm_ipc::ColumnSummary> {
         let ws_idx = self.active_workspace_idx(self.focused_monitor);
+        let viewport_width = self.viewport_width_for(self.focused_monitor);
         self.workspaces
             .get(&self.focused_monitor)
             .and_then(|list| list.get(ws_idx))
@@ -1555,7 +1626,7 @@ impl AppState {
                     .iter()
                     .map(|col| leopardwm_ipc::ColumnSummary {
                         window_ids: col.windows().to_vec(),
-                        width_px: ws.effective_column_width(col),
+                        width_px: ws.effective_column_width(ws.focused_row(), col, viewport_width),
                         height_weights: col.height_weights().to_vec(),
                         mode: match col.mode() {
                             leopardwm_core_layout::ColumnMode::Vertical => {
@@ -1735,12 +1806,64 @@ impl AppState {
             ws.set_centering_mode(config.layout.centering_mode.into());
             ws.set_center_past_edges(config.layout.center_past_edges);
             ws.set_fit_unfocused(config.layout.fit_unfocused);
+            ws.set_single_column_full_width(config.layout.single_column_full_width);
             ws.set_center_columns(config.layout.center_columns.center_columns.into());
             ws.set_reduce_motion(self.reduce_motion);
             ws.set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
             ws_vec.push(ws);
         }
         ws_vec.get_mut(idx)
+    }
+
+    /// Partition window IDs into still-current `(hwnd, expected_token)` entries
+    /// and already-replaced IDs using recorded admission tokens.
+    pub(crate) fn partition_managed_window_admissions(
+        &self,
+        window_ids: &[u64],
+    ) -> (Vec<(u64, Option<u64>)>, Vec<u64>) {
+        let mut current = Vec::new();
+        let mut stale = Vec::new();
+        for &wid in window_ids {
+            if self.managed_lifetime_replaced(wid) {
+                stale.push(wid);
+            } else {
+                current.push((wid, self.managed_lifetime_tokens.get(&wid).copied()));
+            }
+        }
+        (current, stale)
+    }
+
+    /// Partition managed windows into still-current `(hwnd, expected_token)`
+    /// entries and already-replaced IDs using recorded admission tokens.
+    pub(crate) fn managed_window_ids_for_orderly_quit(
+        &self,
+    ) -> (Vec<(u64, Option<u64>)>, Vec<u64>) {
+        use std::collections::HashSet;
+
+        let mut ids = self.all_managed_window_ids();
+        let mut seen: HashSet<u64> = ids.iter().copied().collect();
+        if let Some(pad) = self.scratchpad {
+            if seen.insert(pad.window_id) {
+                ids.push(pad.window_id);
+            }
+        }
+        if let Some(drag) = &self.drag_state {
+            if drag.is_tiled && seen.insert(drag.hwnd) {
+                ids.push(drag.hwnd);
+            }
+        }
+        let mut stash_keys: Vec<_> = self.stashed_monitor_layouts.keys().collect();
+        stash_keys.sort();
+        for key in stash_keys {
+            for workspace in &self.stashed_monitor_layouts[key].workspaces {
+                for wid in workspace.all_window_ids() {
+                    if self.managed_lifetime_tokens.contains_key(&wid) && seen.insert(wid) {
+                        ids.push(wid);
+                    }
+                }
+            }
+        }
+        self.partition_managed_window_admissions(&ids)
     }
 
     pub(crate) fn invalidate_display_change_constraints(&mut self, needs_full: bool) {
@@ -1799,40 +1922,38 @@ pub(crate) fn merged_cleanup_window_ids(
     merged
 }
 
-pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_label: &str) {
-    leopardwm_platform_win32::stop_placement_mover();
-    use leopardwm_platform_win32::{
-        enumerate_windows, restore_windows_moved_offscreen_and_uncloak_managed,
-        uncloak_all_managed_windows,
-    };
-    use tracing::warn;
-
-    let discovered_window_ids = match enumerate_windows() {
-        Ok(windows) => windows.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+fn enumerate_recovery_window_ids(context_label: &str) -> Vec<u64> {
+    match leopardwm_platform_win32::enumerate_windows() {
+        Ok(windows) => windows.into_iter().map(|w| w.hwnd).collect(),
         Err(e) => {
-            warn!(
+            tracing::warn!(
                 "Failed to enumerate windows during {} recovery: {}",
-                context_label, e
+                context_label,
+                e
             );
             Vec::new()
         }
-    };
-    let recovery_window_ids = merged_cleanup_window_ids(managed_window_ids, &discovered_window_ids);
-
-    match restore_windows_moved_offscreen_and_uncloak_managed(
-        &recovery_window_ids,
-        managed_window_ids,
-    ) {
-        Ok(restored) => {
-            if restored > 0 {
-                info!(
-                    "Restored or queued restoration for {} off-screen windows",
-                    restored
-                );
-            }
-        }
-        Err(e) => warn!("MoveOffScreen recovery failed: {}", e),
     }
+}
+
+fn restore_offscreen_and_uncloak_logged(window_ids: &[u64]) {
+    match leopardwm_platform_win32::restore_windows_moved_offscreen_and_uncloak(window_ids) {
+        Ok(restored) if restored > 0 => {
+            info!(
+                "Restored or queued restoration for {} off-screen windows",
+                restored
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("MoveOffScreen recovery failed: {}", e),
+    }
+}
+
+pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_label: &str) {
+    leopardwm_platform_win32::stop_placement_mover();
+    let discovered_window_ids = enumerate_recovery_window_ids(context_label);
+    let recovery_window_ids = merged_cleanup_window_ids(managed_window_ids, &discovered_window_ids);
+    restore_offscreen_and_uncloak_logged(&recovery_window_ids);
 
     // Uncloak only managed windows. The panic-grade `uncloak_all_visible_windows()`
     // sweep — which yanks every top-level sentinel-parked window on the desktop
@@ -1840,5 +1961,45 @@ pub(crate) fn run_visibility_recovery_pass(managed_window_ids: &[u64], context_l
     // apply timeouts (e.g. from CPU pressure during a heavy rebuild) should not
     // drag off-workspace windows onto the active one. Panic hooks still call
     // `uncloak_all_visible_windows()` directly for real crash recovery.
-    uncloak_all_managed_windows(managed_window_ids);
+    leopardwm_platform_win32::uncloak_all_managed_windows(managed_window_ids);
+}
+
+/// Visibility recovery for orderly quit.
+///
+/// Captures admission tokens for managed windows before stopping the mover or
+/// enumerating the desktop. Known replaced managed handles are excluded from
+/// both managed restore and unmanaged discovery. Uncloaking runs even if the
+/// unmanaged pass fails early.
+pub(crate) fn run_orderly_quit_visibility_recovery(
+    managed_windows: &[(u64, Option<u64>)],
+    stale_managed_ids: &[u64],
+    context_label: &str,
+) {
+    use std::collections::HashSet;
+
+    match leopardwm_platform_win32::restore_managed_windows_for_orderly_quit(managed_windows) {
+        Ok(restored) if restored > 0 => {
+            info!(
+                "Restored or queued orderly-quit restoration for {} managed window(s)",
+                restored
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Orderly-quit managed window recovery failed: {}", e),
+    }
+
+    let excluded: HashSet<u64> = managed_windows
+        .iter()
+        .map(|&(id, _)| id)
+        .chain(stale_managed_ids.iter().copied())
+        .collect();
+    let mut unmanaged_window_ids: Vec<u64> = enumerate_recovery_window_ids(context_label)
+        .into_iter()
+        .filter(|id| !excluded.contains(id))
+        .collect();
+    unmanaged_window_ids.sort_unstable();
+    unmanaged_window_ids.dedup();
+
+    restore_offscreen_and_uncloak_logged(&unmanaged_window_ids);
+    leopardwm_platform_win32::dwm_uncloak_all();
 }

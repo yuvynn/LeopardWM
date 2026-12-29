@@ -16,12 +16,17 @@ pub(crate) enum LayoutApplyOutcome {
 
 fn effective_column_widths(
     workspace: &leopardwm_core_layout::Workspace,
+    viewport_width: i32,
 ) -> impl Iterator<Item = i32> + '_ {
     workspace
         .rows()
         .iter()
-        .flat_map(|row| row.columns().iter())
-        .map(|column| workspace.effective_column_width(column))
+        .enumerate()
+        .flat_map(move |(row_idx, row)| {
+            row.columns().iter().map(move |column| {
+                workspace.effective_column_width(row_idx, column, viewport_width)
+            })
+        })
 }
 
 pub(crate) fn should_dispatch_visible_tiled_placement(
@@ -641,6 +646,7 @@ impl AppState {
                 self.show_border(hwnd);
             }
         }
+        self.refresh_live_reorder_drag_hint();
         self.update_tab_strip_for_animation();
         Ok(true)
     }
@@ -667,7 +673,7 @@ impl AppState {
         self.display_change_apply_retry = None;
         self.paused = true;
         self.demote_all_floating_topmost("apply timeout");
-        self.release_ghost_sources_on_pause();
+        self.release_animation_resources_on_pause();
         leopardwm_platform_win32::disarm_drag_float();
         self.resume_deferred_apply_worker_recovery();
         let msg = layout_apply_timeout_message(timeout);
@@ -712,6 +718,10 @@ impl AppState {
         force: bool,
         refresh_focus_border: bool,
     ) -> Result<LayoutApplyOutcome> {
+        #[cfg(test)]
+        {
+            self.layout_apply_count += 1;
+        }
         self.reap_finished_pending_apply_workers_with_recovery();
         self.repin_sticky_floating_windows();
 
@@ -1441,7 +1451,8 @@ impl AppState {
             };
             for workspace in workspaces {
                 if (workspace.center_columns() != leopardwm_core_layout::CenterColumns::Off
-                    || workspace.row_count() > 1)
+                    || workspace.row_count() > 1
+                    || workspace.single_column_full_width())
                     && workspace.fullscreen_window_id().is_none()
                 {
                     workspace.reconcile_scroll_bounds(monitor.work_area.width);
@@ -1476,9 +1487,9 @@ impl AppState {
                     clear(workspace);
                     continue;
                 }
-                let before: Vec<_> = effective_column_widths(workspace).collect();
+                let before: Vec<_> = effective_column_widths(workspace, viewport_width).collect();
                 clear(workspace);
-                if !effective_column_widths(workspace).eq(before) {
+                if !effective_column_widths(workspace, viewport_width).eq(before) {
                     if workspace.is_animating() || structural_transition_active {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     } else {
@@ -1502,6 +1513,7 @@ impl AppState {
             else {
                 continue;
             };
+            let viewport_width = self.viewport_width_for(monitor_id);
             let usable_width = self
                 .workspaces
                 .get(&monitor_id)
@@ -1522,7 +1534,9 @@ impl AppState {
             {
                 prior_widths
                     .entry((monitor_id, workspace_idx))
-                    .or_insert_with(|| effective_column_widths(workspace).collect::<Vec<_>>());
+                    .or_insert_with(|| {
+                        effective_column_widths(workspace, viewport_width).collect::<Vec<_>>()
+                    });
                 workspace.set_window_min_width(violation.window_id, violation.min_width);
             }
         }
@@ -1538,7 +1552,7 @@ impl AppState {
             else {
                 continue;
             };
-            if effective_column_widths(workspace).eq(before) {
+            if effective_column_widths(workspace, viewport_width).eq(before) {
                 continue;
             }
             constraints_changed = true;
@@ -1600,6 +1614,7 @@ impl AppState {
                 self.show_border(hwnd);
             }
         }
+        self.refresh_live_reorder_drag_hint();
         self.update_tab_strip();
 
         // Deduplicate on layout structure, not interpolated frame positions.

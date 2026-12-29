@@ -62,14 +62,20 @@ impl AppState {
     }
 
     pub(crate) fn lifetime_replaced_since(&self, hwnd: u64, recorded: Option<u64>) -> bool {
+        self.lifetime_replacement_status(hwnd, recorded)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn lifetime_replacement_status(
+        &self,
+        hwnd: u64,
+        recorded: Option<u64>,
+    ) -> Result<bool, IdentityReadError> {
         let Some(recorded) = recorded else {
-            return false;
+            return Ok(false);
         };
-        match self.read_managed_identity(hwnd) {
-            Ok(None) => true,
-            Ok(Some(token)) => token != recorded,
-            Err(_) => false,
-        }
+        self.read_managed_identity(hwnd)
+            .map(|current| current != Some(recorded))
     }
 
     /// A recorded member survives Destroyed only on a matching token or a
@@ -95,6 +101,11 @@ impl AppState {
         if !self.is_managed_member(hwnd) || !self.managed_lifetime_replaced(hwnd) {
             return false;
         }
+        self.depart_confirmed_replaced_lifetime(hwnd);
+        true
+    }
+
+    pub(crate) fn depart_confirmed_replaced_lifetime(&mut self, hwnd: u64) {
         debug!("Departing recycled managed hwnd {hwnd} so the replacement can be admitted");
         self.depart_destroyed_or_hidden_window(
             hwnd,
@@ -105,7 +116,6 @@ impl AppState {
         // so it cannot reject the replacement. Created checks suppression after
         // this helper; enumeration does not.
         self.recently_hidden_hwnds.remove(&hwnd);
-        true
     }
 
     /// `true` when admission must stop because this HWND is still the recorded window.
@@ -143,10 +153,12 @@ impl AppState {
     }
 
     pub(crate) fn take_managed_lifetime_token(&mut self, hwnd: u64) -> Option<u64> {
+        leopardwm_platform_win32::snapshot::snapshot_remove(hwnd);
         leopardwm_platform_win32::clear_suspected_oversize(hwnd);
         self.window_move_recheck_attempts.remove(&hwnd);
         self.deferred_moved_or_resized.remove(&hwnd);
         self.deferred_physical_landings.remove(&hwnd);
+        self.pending_inactive_workspace_parks.remove(&hwnd);
         self.size_ignored_windows.remove(&hwnd);
         self.pending_maximized_admission_restores.remove(&hwnd);
         self.defocused_maximized_restore_attempts.remove(&hwnd);
@@ -157,6 +169,8 @@ impl AppState {
         self.post_admission_maximize_restore_eligible.remove(&hwnd);
         self.forget_recreated_window_lifetime(hwnd);
         self.left_insert_focus_reveal_guards.remove(&hwnd);
+        self.pending_unresponsive_focus
+            .take_if(|p| p.window_id == hwnd);
         self.managed_lifetime_admitted_at_event_ms.remove(&hwnd);
         leopardwm_platform_win32::forget_stale_frame_refresh(hwnd);
         self.managed_lifetime_tokens.remove(&hwnd)
@@ -232,6 +246,18 @@ impl AppState {
                 || self.injected_lifetime_tokens.contains_key(&hwnd);
             if !live {
                 return Err(IdentityReadError::Gone);
+            }
+            if let Some((target, remaining)) = self
+                .injected_managed_gone_after_reads
+                .get()
+                .filter(|(target, _)| *target == hwnd)
+            {
+                if remaining == 0 {
+                    self.injected_managed_gone_after_reads.set(None);
+                    return Err(IdentityReadError::Gone);
+                }
+                self.injected_managed_gone_after_reads
+                    .set(Some((target, remaining - 1)));
             }
             Ok(self.injected_managed_tokens.get(&hwnd).copied())
         }

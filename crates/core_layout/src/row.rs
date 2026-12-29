@@ -28,6 +28,8 @@ pub struct WorkspaceRow {
     #[serde(skip)]
     pub(crate) fit_release: std::cell::RefCell<Option<FitRelease>>,
     #[serde(skip)]
+    pub(crate) single_column_manual: std::cell::RefCell<Option<Vec<WindowId>>>,
+    #[serde(skip)]
     pub(crate) edge_alignment: Option<EdgeAlignment>,
 }
 
@@ -60,6 +62,7 @@ impl Default for WorkspaceRow {
             scroll_offset: 0.0,
             active_animation: None,
             fit_release: Default::default(),
+            single_column_manual: Default::default(),
             edge_alignment: None,
         }
     }

@@ -2,24 +2,40 @@ use crate::state::*;
 use leopardwm_platform_win32::get_process_executable;
 use tracing::{debug, info};
 
+#[cfg(test)]
+pub(crate) fn is_same_process_hwnd(wid: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
+    thread != 0 && pid == std::process::id()
+}
+
 pub(crate) fn restore_minimized_for_focus(wid: u64) {
     #[cfg(test)]
-    {
+    if !is_same_process_hwnd(wid) {
         // Model-only tests use placeholder IDs that can resolve to real HWNDs.
         // Fixture windows are owned by this test process; user windows are not.
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-
-        let mut pid = 0;
-        let thread = unsafe { GetWindowThreadProcessId(HWND(wid as *mut _), Some(&mut pid)) };
-        if thread == 0 || pid != std::process::id() {
-            return;
-        }
+        return;
     }
     if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
         && !leopardwm_platform_win32::is_placement_cloaked(wid)
     {
         let _ = leopardwm_platform_win32::set_foreground_window(wid);
+    }
+}
+
+pub(crate) fn restore_minimized_for_focus_with_identity(wid: u64, expected_token: Option<u64>) {
+    #[cfg(test)]
+    if std::env::var_os("LEOPARDWM_TEST_PLACEMENT_CHILD").is_none() || !is_same_process_hwnd(wid) {
+        let _ = expected_token;
+        return;
+    }
+    if leopardwm_platform_win32::window_minimized_state(wid) == Some(true)
+        && !leopardwm_platform_win32::is_placement_cloaked(wid)
+    {
+        let _ = leopardwm_platform_win32::set_foreground_window_if_responsive(wid, expected_token);
     }
 }
 
@@ -541,6 +557,7 @@ impl AppState {
             tabs: Vec<TabLabel>,
             active_idx: usize,
             scale: f64,
+            target_hwnd: u64,
         }
         let mut desired: std::collections::HashMap<(isize, usize, usize, usize), StripShow> =
             std::collections::HashMap::new();
@@ -548,6 +565,7 @@ impl AppState {
         let monitor_ids: Vec<isize> = self.workspaces.keys().copied().collect();
         for monitor in monitor_ids {
             let ws_idx = self.active_workspace_idx(monitor);
+            let viewport = self.layout_viewport(monitor);
             let Some(ws_vec) = self.workspaces.get(&monitor) else {
                 continue;
             };
@@ -565,6 +583,9 @@ impl AppState {
             for (row_idx, row) in ws.rows().iter().enumerate() {
                 for (col_idx, col) in row.columns().iter().enumerate() {
                     if !col.is_tabbed() {
+                        continue;
+                    }
+                    if !ws.column_has_tab_strip_room(row_idx, col_idx, viewport) {
                         continue;
                     }
                     let Some(visible_tab) = col.effective_visible_tab(|w| ws.is_minimized(w))
@@ -586,13 +607,15 @@ impl AppState {
                     let content_rect = self
                         .expected_physical_rect(visible_hwnd)
                         .unwrap_or(content_rect);
-                    let strip_height =
-                        (self.config.appearance.tab_strip_height as f64 * scale).round() as i32;
-                    let bottom_gap = (self.config.layout.gap.max(0) as f64 * scale).round() as i32;
+                    let strip = crate::helpers::scale_tab_strip(
+                        self.config.appearance.tab_strip_height,
+                        self.config.layout.gap,
+                        scale,
+                    );
                     let strip_rect = crate::physical_placement::tab_strip_rect(
                         content_rect,
-                        strip_height,
-                        bottom_gap,
+                        strip.height,
+                        strip.gap,
                     );
                     let Some(rect) = self.project_decoration_rect(visible_hwnd, strip_rect) else {
                         continue;
@@ -631,6 +654,7 @@ impl AppState {
                             tabs,
                             active_idx,
                             scale,
+                            target_hwnd: visible_hwnd,
                         },
                     );
                 }
@@ -674,6 +698,7 @@ impl AppState {
                 col_idx,
                 show.scale,
                 close_action,
+                show.target_hwnd,
             );
         }
     }
@@ -689,10 +714,114 @@ impl AppState {
     /// Preserve floating focus on the active workspace instead of replacing it
     /// with the workspace's tiled focus.
     pub(crate) fn sync_foreground_window(&mut self) {
+        self.sync_foreground_window_inner(None);
+    }
+
+    pub(crate) fn sync_foreground_window_for_scratchpad(&mut self, wid: u64) {
+        self.sync_foreground_window_inner(Some(wid));
+    }
+
+    pub(crate) fn focus_window_or_release_foreground(
+        &mut self,
+        hwnd: u64,
+        check_identity: bool,
+        target_cloaked: Option<bool>,
+    ) {
+        #[cfg(test)]
+        if std::env::var_os("LEOPARDWM_TEST_PLACEMENT_CHILD").is_none()
+            || !is_same_process_hwnd(hwnd)
+        {
+            let _ = (check_identity, target_cloaked);
+            return;
+        }
+        let marked = leopardwm_platform_win32::is_marked_placement_owner(hwnd);
+        if target_cloaked == Some(true)
+            || (target_cloaked.is_none()
+                && marked
+                && leopardwm_platform_win32::is_placement_cloaked(hwnd))
+        {
+            if marked {
+                self.release_parked_foreground();
+            }
+            return;
+        }
+        let is_shown_scratchpad = self
+            .scratchpad
+            .is_some_and(|pad| pad.shown && pad.window_id == hwnd);
+        let result = if check_identity || is_shown_scratchpad {
+            let expected_token = self.managed_lifetime_tokens.get(&hwnd).copied();
+            leopardwm_platform_win32::set_foreground_window_if_responsive_detailed(
+                hwnd,
+                expected_token,
+            )
+        } else {
+            leopardwm_platform_win32::set_foreground_window_detailed(hwnd)
+        };
+        use leopardwm_platform_win32::ForegroundRequestOutcome as Fg;
+        let summon = is_shown_scratchpad && self.previous_focused_hwnd != Some(hwnd);
+        if matches!(result, Ok(Fg::TargetUnresponsive | Fg::NotFocused)) {
+            self.release_parked_foreground();
+        }
+        self.record_foreground_result(hwnd, result, summon);
+    }
+
+    pub(crate) fn record_foreground_result(
+        &mut self,
+        hwnd: u64,
+        result: Result<
+            leopardwm_platform_win32::ForegroundRequestOutcome,
+            leopardwm_platform_win32::Win32Error,
+        >,
+        scratchpad_summon: bool,
+    ) {
+        match result {
+            Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, scratchpad_summon),
+            Err(error) => {
+                self.pending_unresponsive_focus = None;
+                tracing::warn!("Could not focus window {hwnd}: {error:?}");
+            }
+        }
+    }
+
+    pub(crate) fn record_foreground_outcome(
+        &mut self,
+        hwnd: u64,
+        outcome: leopardwm_platform_win32::ForegroundRequestOutcome,
+        scratchpad_summon: bool,
+    ) {
+        use leopardwm_platform_win32::ForegroundRequestOutcome as Fg;
+        let (observed_foreground, probe_hwnd) = match outcome {
+            Fg::TargetUnresponsive => {
+                #[cfg(test)]
+                let fg = self.injected_foreground_hwnd.flatten();
+                #[cfg(not(test))]
+                let fg = leopardwm_platform_win32::get_foreground_window();
+                (fg, hwnd)
+            }
+            Fg::RefusedWithUnresponsiveForeground(blocker) => (Some(blocker), blocker),
+            _ => {
+                self.pending_unresponsive_focus = None;
+                return;
+            }
+        };
+        self.pending_unresponsive_focus = Some(PendingUnresponsiveFocus {
+            window_id: hwnd,
+            token: self.managed_lifetime_tokens.get(&hwnd).copied(),
+            scratchpad_summon,
+            observed_foreground,
+            probe_hwnd,
+        });
+    }
+
+    fn sync_foreground_window_inner(&mut self, responsive_only_target: Option<u64>) {
         let focused_hwnd = self.focused_floating_window().or_else(|| {
             self.focused_workspace()
                 .and_then(|ws| ws.focused_visible_window())
         });
+        self.pending_unresponsive_focus
+            .take_if(|p| focused_hwnd != Some(p.window_id));
+        #[cfg(test)]
+        self.foreground_sync_targets.push(focused_hwnd);
 
         if let Some(hwnd) = focused_hwnd {
             self.show_border(hwnd);
@@ -704,24 +833,18 @@ impl AppState {
             // state still updates so Alt+Tab / next-Focused-event correctly
             // resync once the cloak lifts.
             let target_cloaked = leopardwm_platform_win32::is_placement_cloaked(hwnd);
-
-            // Set foreground window — track it regardless of OS result since
-            // this is our intended focus. The call can fail if the window
-            // vanished between layout and here, which is a transient condition.
-            // Skipped under #[cfg(test)] so placeholder hwnds (100, 200, …)
-            // can't collide with a real running HWND and lag the user's mouse
-            // via AttachThreadInput.
-            #[cfg(not(test))]
-            if !target_cloaked {
-                let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
-            }
-            #[cfg(test)]
-            let _ = target_cloaked; // silence unused warning under cfg(test)
+            self.focus_window_or_release_foreground(
+                hwnd,
+                responsive_only_target == Some(hwnd),
+                Some(target_cloaked),
+            );
             self.previous_focused_hwnd = Some(hwnd);
             self.update_tab_strip();
             let monitor = self.focused_monitor as i64;
             self.broadcast_focused_window_if_changed(monitor, Some(hwnd));
         } else {
+            // The placeholder can now belong to an empty workspace instead.
+            self.overview_focus_pending = false;
             self.release_parked_foreground_for_empty_selection();
             // No focused window on the active workspace — clear stale state
             // so border/focus don't target a window that's no longer here.
@@ -757,14 +880,55 @@ impl AppState {
         suppress: bool,
     ) {
         self.pending_suppress_landing_focus_resync = false;
-        if !self
+        let sync = self.landing_will_sync_focus(suppress);
+        if self.overview_focus_pending {
+            self.finish_overview_focus(sync);
+        } else if sync {
+            self.sync_foreground_window();
+        }
+    }
+
+    pub(crate) fn foreground_placeholder(
+        &self,
+    ) -> Option<&leopardwm_platform_win32::focus_placeholder::FocusPlaceholder> {
+        let placeholder = self.focus_placeholder.as_ref()?;
+        #[cfg(test)]
+        let foreground = self.injected_foreground_hwnd.flatten();
+        #[cfg(not(test))]
+        let foreground = leopardwm_platform_win32::get_foreground_window();
+        (foreground == Some(placeholder.window_id())).then_some(placeholder)
+    }
+
+    // Overview already synced logical focus. Only the native transfer was
+    // deferred, and a newer foreground can win before its WinEvent arrives.
+    pub(crate) fn finish_overview_focus(&mut self, activate: bool) {
+        if !std::mem::take(&mut self.overview_focus_pending) {
+            return;
+        }
+        let Some(placeholder) = self.foreground_placeholder() else {
+            return;
+        };
+        let target = self.previous_focused_hwnd.filter(|&id| {
+            activate
+                && self
+                    .focused_workspace()
+                    .and_then(|ws| ws.focused_visible_window())
+                    == Some(id)
+        });
+        // Exercise cancellation on our own placeholder, never activate a test HWND.
+        if !cfg!(test) || target.is_none() {
+            placeholder.finish_reveal(target);
+        }
+        #[cfg(test)]
+        self.foreground_sync_targets.push(target);
+    }
+
+    pub(crate) fn landing_will_sync_focus(&self, suppress: bool) -> bool {
+        !self
             .drag_state
             .as_ref()
             .is_some_and(|drag| drag.removed_from_source)
             && should_sync_foreground_on_animation_landing(self.paused, suppress)
-        {
-            self.sync_foreground_window();
-        }
     }
 }
 

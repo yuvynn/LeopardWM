@@ -69,6 +69,9 @@ center_columns = "off"
 # Shrink partially visible, unfocused columns to the visible viewport width.
 # fit_unfocused = false
 
+# Fill a row with one active tiled column without changing its saved width.
+# single_column_full_width = false
+
 [appearance]
 # Settings, tray, and daemon notification language: bundled locale filename stem (default "en")
 language = "en"
@@ -165,6 +168,11 @@ focus_follows_mouse = false
 # These options are independent of vertical workspace_edge_wrap.
 # focus_crosses_monitors = false
 # move_crosses_monitors = false
+
+# Wrap focus left/right between the ends of the current row, or between floating
+# windows. With focus_crosses_monitors on, a tiled column goes to a neighboring
+# monitor first.
+# focus_wrap = false
 
 # Floating move and keyboard or wheel nudge distance in logical pixels (1-1000).
 # move_step = 50

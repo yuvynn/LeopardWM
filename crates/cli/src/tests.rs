@@ -115,8 +115,24 @@ fn test_cli_focus_commands_allow_daemon_foreground() {
         (&["lwm", "focus-monitor", "right"], true),
         (&["lwm", "focus-monitor", "up"], true),
         (&["lwm", "focus-monitor", "down"], true),
-        (&["lwm", "move-to-workspace", "2"], false),
+        (&["lwm", "focus-monitor", "next"], true),
+        (&["lwm", "focus-row", "up"], true),
+        (&["lwm", "focus-row", "down"], true),
+        (&["lwm", "focus-row", "1"], true),
+        (&["lwm", "focus-row", "2"], true),
+        (&["lwm", "focus-row", "3"], true),
+        (&["lwm", "focus-row", "4"], true),
+        (&["lwm", "move-to-workspace", "2"], true),
+        (&["lwm", "move-to-workspace-next"], true),
+        (&["lwm", "move-to-workspace-prev"], true),
+        (&["lwm", "move-to-monitor", "left"], true),
+        (&["lwm", "move-to-monitor", "right"], true),
+        (&["lwm", "move-to-monitor", "up"], true),
+        (&["lwm", "move-to-monitor", "down"], true),
+        (&["lwm", "scratchpad-stash"], true),
+        (&["lwm", "scratchpad-toggle"], true),
         (&["lwm", "query", "focused"], false),
+        (&["lwm", "cycle-width"], false),
     ];
     for &(args, expected) in cases {
         let cli = Cli::try_parse_from(args).unwrap();
@@ -302,7 +318,7 @@ fn test_to_ipc_command_resize_negative() {
 #[test]
 fn test_to_ipc_command_focus_monitor_left() {
     let cmd = Commands::FocusMonitor {
-        direction: MonitorDirection::Left,
+        direction: FocusMonitorTarget::Left,
     };
     assert!(matches!(to_ipc_command(&cmd), IpcCommand::FocusMonitorLeft));
 }
@@ -310,7 +326,7 @@ fn test_to_ipc_command_focus_monitor_left() {
 #[test]
 fn test_to_ipc_command_focus_monitor_right() {
     let cmd = Commands::FocusMonitor {
-        direction: MonitorDirection::Right,
+        direction: FocusMonitorTarget::Right,
     };
     assert!(matches!(
         to_ipc_command(&cmd),
@@ -344,16 +360,23 @@ fn test_to_ipc_command_move_to_monitor_right() {
 fn test_to_ipc_command_focus_monitor_up_down() {
     assert!(matches!(
         to_ipc_command(&Commands::FocusMonitor {
-            direction: MonitorDirection::Up,
+            direction: FocusMonitorTarget::Up,
         }),
         IpcCommand::FocusMonitorUp
     ));
     assert!(matches!(
         to_ipc_command(&Commands::FocusMonitor {
-            direction: MonitorDirection::Down,
+            direction: FocusMonitorTarget::Down,
         }),
         IpcCommand::FocusMonitorDown
     ));
+}
+
+#[test]
+fn test_cli_focus_monitor_next_parses_and_move_to_monitor_rejects_next() {
+    let cli = Cli::try_parse_from(["lwm", "focus-monitor", "next"]).unwrap();
+    assert_eq!(to_ipc_command(&cli.command), IpcCommand::FocusMonitorNext);
+    assert!(Cli::try_parse_from(["lwm", "move-to-monitor", "next"]).is_err());
 }
 
 #[test]
@@ -1813,4 +1836,61 @@ fn daemon_log_path_uses_reported_paths_and_explains_fallbacks() {
             "default path because the daemon state could not be checked"
         )
     );
+}
+
+#[test]
+fn plan_watchdog_launch_checks_watchdog_dir_for_daemon() {
+    let root = std::env::temp_dir().join(format!(
+        "leopardwm-test-watchdog-launch-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let other_dir = root.join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other_daemon = other_dir.join(daemon_binary_name());
+    fs::write(&other_daemon, b"").unwrap();
+
+    for (name, has_daemon_beside_watchdog, found_daemon) in [
+        (
+            "same_folder_with_daemon_elsewhere",
+            true,
+            Some(other_daemon.as_path()),
+        ),
+        (
+            "daemon_in_other_folder_only",
+            false,
+            Some(other_daemon.as_path()),
+        ),
+        ("daemon_missing", false, None),
+    ] {
+        let watchdog_dir = root.join(name);
+        fs::create_dir_all(&watchdog_dir).unwrap();
+        let watchdog_path = watchdog_dir.join("leopardwm-watchdog.exe");
+        fs::write(&watchdog_path, b"").unwrap();
+        if has_daemon_beside_watchdog {
+            fs::write(watchdog_dir.join(daemon_binary_name()), b"").unwrap();
+        }
+
+        let plan = plan_watchdog_launch(&watchdog_path, found_daemon);
+        match name {
+            "same_folder_with_daemon_elsewhere" => assert_eq!(plan, WatchdogLaunch::Watchdog),
+            "daemon_in_other_folder_only" => match plan {
+                WatchdogLaunch::DirectDaemon(message) => {
+                    assert!(
+                        message.contains(&watchdog_dir.display().to_string()),
+                        "expected watchdog dir in message: {message}"
+                    );
+                    assert!(
+                        message.contains("no crash recovery"),
+                        "expected no crash recovery note in message: {message}"
+                    );
+                }
+                other => panic!("expected DirectDaemon for {name}, got {other:?}"),
+            },
+            "daemon_missing" => assert_eq!(plan, WatchdogLaunch::BuildDaemon),
+            _ => unreachable!(),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }

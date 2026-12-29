@@ -16,6 +16,10 @@ use std::sync::Mutex;
 #[path = "config_recovery.rs"]
 mod recovery;
 
+#[cfg(test)]
+#[path = "config_schema.rs"]
+mod config_schema;
+
 /// Executables whose windows should never be tiled (system dialogs, security prompts, etc.).
 /// These are appended as built-in Ignore rules after user-defined rules.
 const BUILTIN_IGNORE_EXECUTABLES: &[&str] = &[
@@ -31,6 +35,8 @@ const BUILTIN_FLOAT_RULES: &[(&str, &str)] = &[
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct Config {
     /// Layout configuration.
@@ -63,6 +69,8 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct GlazewmCompatConfig {
     pub enabled: bool,
@@ -79,6 +87,8 @@ impl Default for GlazewmCompatConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct OverviewConfig {
     /// How overview cards render their body.
@@ -91,6 +101,7 @@ pub struct OverviewConfig {
 /// windows, cached capture-on-hide snapshots, or the static icon
 /// placeholder.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OverviewRender {
     /// Live DWM thumbnail previews (last frame for windows on hidden
@@ -112,6 +123,8 @@ pub enum OverviewRender {
 /// workspace unnamed (shown by its number). Trailing entries may be
 /// omitted; only workspaces you want to name need an entry.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct WorkspacesConfig {
     /// Display names for workspaces 1-9, by position.
@@ -131,6 +144,8 @@ impl WorkspacesConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct LayoutConfig {
     /// Gap between columns in pixels.
@@ -171,6 +186,9 @@ pub struct LayoutConfig {
     /// The column gets its normal width back when focused. Default false.
     #[serde(default = "default_false")]
     pub fit_unfocused: bool,
+
+    #[serde(default = "default_false")]
+    pub single_column_full_width: bool,
 
     #[serde(default)]
     pub mouse_resize: MouseResize,
@@ -218,6 +236,8 @@ pub struct LayoutConfig {
 
 /// Configuration for row splits in specific workspace(s).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 pub struct WorkspaceRowsConfig {
     /// Target workspaces (1-based, 1..=9).
     /// Accepts a single number (`workspace = 1`), an array (`workspaces = [1, 2]`),
@@ -227,10 +247,12 @@ pub struct WorkspaceRowsConfig {
         alias = "workspace",
         deserialize_with = "deserialize_one_or_many_workspaces"
     )]
+    #[cfg_attr(test, schemars(with = "config_schema::WorkspaceSelector"))]
     pub workspaces: Vec<u8>,
 
     /// Row split as percentages, fractions, or weights, top to bottom (max 4 rows).
     #[serde(default = "default_row_split", deserialize_with = "deserialize_split")]
+    #[cfg_attr(test, schemars(with = "config_schema::RowSplit"))]
     pub split: Vec<String>,
 }
 
@@ -248,6 +270,8 @@ impl WorkspaceRowsConfig {
 
 /// Multi-row layout configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct RowsConfig {
     /// Vertical gap between rows in pixels. Default: 8.
@@ -261,6 +285,7 @@ pub struct RowsConfig {
     /// Global/fallback row split as percentages, fractions, or weights, top to bottom.
     /// Default: ["100%"] (single row).
     #[serde(default = "default_row_split", deserialize_with = "deserialize_split")]
+    #[cfg_attr(test, schemars(with = "config_schema::RowSplit"))]
     pub split: Vec<String>,
 }
 
@@ -518,6 +543,7 @@ impl Default for LayoutConfig {
             centering_mode: CenteringModeConfig::default(),
             center_past_edges: false,
             fit_unfocused: false,
+            single_column_full_width: false,
             center_columns: CenterColumnsSetting::default(),
             mouse_resize: MouseResize::default(),
             offscreen_mode: OffscreenMode::default(),
@@ -599,6 +625,7 @@ impl LayoutConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CenterColumnsConfig {
     #[default]
@@ -644,6 +671,7 @@ impl<'de> Deserialize<'de> for CenterColumnsSetting {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum MouseResize {
     #[default]
@@ -652,6 +680,7 @@ pub enum MouseResize {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OffscreenMode {
     #[default]
@@ -660,6 +689,7 @@ pub enum OffscreenMode {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CenteringModeConfig {
     /// Center the focused column in the viewport.
@@ -683,6 +713,8 @@ impl From<CenteringModeConfig> for CenteringMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct AppearanceConfig {
     pub language: String,
@@ -768,6 +800,7 @@ impl Default for AppearanceConfig {
 /// middle-click). The right-click menu items always carry their literal
 /// action and never consult this toggle.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TabCloseAction {
     #[default]
@@ -776,6 +809,7 @@ pub enum TabCloseAction {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TaskbarButtons {
     #[default]
@@ -785,6 +819,7 @@ pub enum TaskbarButtons {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceEdgeWrap {
     #[default]
@@ -794,6 +829,8 @@ pub enum WorkspaceEdgeWrap {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default, remote = "Self")]
 pub struct BehaviorConfig {
     /// Whether to focus new windows automatically.
@@ -911,6 +948,9 @@ pub struct BehaviorConfig {
     pub focus_crosses_monitors: bool,
 
     #[serde(default)]
+    pub focus_wrap: bool,
+
+    #[serde(default)]
     pub move_crosses_monitors: bool,
 
     #[serde(default = "default_move_step")]
@@ -927,6 +967,7 @@ fn default_move_step() -> i32 {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum FixedSizeWindows {
     #[default]
@@ -935,6 +976,7 @@ pub enum FixedSizeWindows {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NewWindowMonitor {
     #[default]
@@ -946,6 +988,7 @@ pub enum NewWindowMonitor {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NewWindowPlacement {
     /// Each new window opens as its own column to the right of the focused
@@ -957,6 +1000,7 @@ pub enum NewWindowPlacement {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DragAction {
     #[default]
@@ -999,6 +1043,7 @@ impl Default for BehaviorConfig {
             skip_empty_workspaces: false,
             follow_window_to_workspace: false,
             focus_crosses_monitors: false,
+            focus_wrap: false,
             move_crosses_monitors: false,
             move_step: default_move_step(),
             move_window_across_rows: false,
@@ -1126,6 +1171,8 @@ fn default_active_border_position() -> String {
 /// action = "ignore"
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 pub struct WindowRule {
     /// Regex pattern to match window class name.
     #[serde(default)]
@@ -1224,6 +1271,7 @@ pub struct WindowRule {
 
 /// Action to take for a matching window.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WindowAction {
     /// Tile the window normally (default behavior).
@@ -1240,6 +1288,7 @@ pub enum WindowAction {
 /// what Windows itself draws. Use this to force a specific style for an app
 /// that misreports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CornerStyle {
     /// Square corners (radius = 0 px).
@@ -1270,6 +1319,7 @@ impl CornerStyle {
 /// nudge_left/nudge_right (move windows by the configured step), and
 /// align_column_left/align_column_right (align to a work-area edge).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct HotkeyConfig {
     /// Modifier keys required for scroll wheel navigation (e.g., "Ctrl+Alt").
@@ -1300,6 +1350,8 @@ impl Default for HotkeyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct GestureConfig {
     /// Whether gesture support is enabled. Takes effect on config reload.
@@ -1444,6 +1496,8 @@ impl Default for GestureConfig {
 /// Snap hints provide visual feedback during resize operations,
 /// showing column boundaries and snap targets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct SnapHintConfig {
     /// Whether snap hints are enabled.
@@ -1482,6 +1536,8 @@ impl Default for SnapHintConfig {
 /// Durations are in milliseconds; 0 means snap instantly (no animation).
 /// Values are clamped to `[0, MAX_ANIMATION_DURATION_MS]` during validation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct AnimationConfig {
     /// Column move / resize / tab-change transitions.
@@ -1502,6 +1558,7 @@ pub struct AnimationConfig {
 
     /// Easing curve applied to all of the above.
     #[serde(default)]
+    #[cfg_attr(test, schemars(with = "config_schema::EasingSchema"))]
     pub easing: leopardwm_core_layout::Easing,
 
     /// Reduce motion (skip animations) while on battery or in Windows power
@@ -1812,6 +1869,27 @@ impl Config {
             self.layout.rows.gap = 0;
         }
 
+        const MAX_LAYOUT_GAP: i32 = 65_535;
+        for (field, val) in [
+            ("layout.gap", &mut self.layout.gap),
+            ("layout.outer_gap_left", &mut self.layout.outer_gap_left),
+            ("layout.outer_gap_right", &mut self.layout.outer_gap_right),
+            ("layout.outer_gap_top", &mut self.layout.outer_gap_top),
+            ("layout.outer_gap_bottom", &mut self.layout.outer_gap_bottom),
+            ("layout.rows.gap", &mut self.layout.rows.gap),
+        ] {
+            if *val > MAX_LAYOUT_GAP {
+                warnings.push(ConfigWarning {
+                    field: field.to_string(),
+                    message: format!(
+                        "{} ({}) exceeds max, clamped to {}",
+                        field, *val, MAX_LAYOUT_GAP
+                    ),
+                });
+                *val = MAX_LAYOUT_GAP;
+            }
+        }
+
         for (idx, rule) in self.window_rules.iter_mut().enumerate() {
             match rule.row {
                 Some(_) if rule.action == WindowAction::Float => {
@@ -1845,24 +1923,7 @@ impl Config {
             }
         }
 
-        // width_presets must not be empty
-        if self.layout.width_presets.is_empty() {
-            warnings.push(ConfigWarning {
-                field: "layout.width_presets".to_string(),
-                message: "Empty width_presets, using defaults".to_string(),
-            });
-            self.layout.width_presets = default_width_presets();
-        }
-
-        self.validate_width_presets(&mut warnings);
-
-        if self.layout.height_presets.is_empty() {
-            warnings.push(ConfigWarning {
-                field: "layout.height_presets".to_string(),
-                message: "Empty height_presets, using defaults".to_string(),
-            });
-            self.layout.height_presets = default_height_presets();
-        }
+        self.validate_layout_presets(&mut warnings);
 
         let modifier = self.behavior.focus_lock_modifier.trim();
         let canonical = normalize_focus_lock_modifier(modifier);
@@ -2027,6 +2088,69 @@ impl Config {
         }
 
         warnings
+    }
+
+    fn validate_layout_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
+        let layout = &mut self.layout;
+        if layout
+            .width_presets
+            .iter()
+            .any(|preset| !preset.is_finite())
+        {
+            warnings.push(ConfigWarning {
+                field: "layout.width_presets".to_string(),
+                message: "Ignoring non-finite width presets".to_string(),
+            });
+            if layout.width_presets.iter().any(|preset| preset.is_finite()) {
+                let remap = |index: usize| match index
+                    .checked_sub(1)
+                    .and_then(|i| layout.width_presets.get(i))
+                {
+                    Some(preset) if preset.is_finite() => Some(
+                        layout.width_presets[..index]
+                            .iter()
+                            .filter(|preset| preset.is_finite())
+                            .count(),
+                    ),
+                    Some(_) => None,
+                    None => Some(index),
+                };
+                let primary = remap(layout.default_width_preset).unwrap_or(1);
+                let secondary = layout.secondary_default_width_preset.and_then(remap);
+                layout.default_width_preset = primary;
+                layout.secondary_default_width_preset = secondary;
+            }
+            layout.width_presets.retain(|preset| preset.is_finite());
+        }
+        if layout
+            .height_presets
+            .iter()
+            .any(|preset| !preset.is_finite())
+        {
+            warnings.push(ConfigWarning {
+                field: "layout.height_presets".to_string(),
+                message: "Ignoring non-finite height presets".to_string(),
+            });
+            layout.height_presets.retain(|preset| preset.is_finite());
+        }
+
+        if self.layout.width_presets.is_empty() {
+            warnings.push(ConfigWarning {
+                field: "layout.width_presets".to_string(),
+                message: "Empty width_presets, using defaults".to_string(),
+            });
+            self.layout.width_presets = default_width_presets();
+        }
+
+        self.validate_width_presets(warnings);
+
+        if self.layout.height_presets.is_empty() {
+            warnings.push(ConfigWarning {
+                field: "layout.height_presets".to_string(),
+                message: "Empty height_presets, using defaults".to_string(),
+            });
+            self.layout.height_presets = default_height_presets();
+        }
     }
 
     fn validate_width_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
@@ -2257,6 +2381,16 @@ impl Config {
         config.layout.migrate_outer_gap();
 
         Self::migrate_hotkey_bindings(&mut config.hotkeys.bindings);
+        let mut migrated_disabled = HashSet::new();
+        config.hotkeys.disabled.retain_mut(|action| {
+            let canonical = canonical_action_id(action);
+            if matches!(canonical.as_str(), "cycle_width_up" | "cycle_width_down") {
+                *action = canonical;
+                migrated_disabled.insert(action.clone())
+            } else {
+                true
+            }
+        });
 
         Self::merge_default_hotkeys(&mut config.hotkeys);
 
@@ -2859,6 +2993,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_column_full_width_config_defaults_and_round_trips() {
+        let default: Config = toml::from_str("").unwrap();
+        let default_value = toml::Value::try_from(default).unwrap();
+        assert_eq!(
+            default_value["layout"]["single_column_full_width"].as_bool(),
+            Some(false)
+        );
+
+        for enabled in [false, true] {
+            let input = format!("[layout]\nsingle_column_full_width = {enabled}");
+            let config: Config = toml::from_str(&input).unwrap();
+            let saved = toml::to_string(&config).unwrap();
+            let restored: toml::Value = toml::from_str(&saved).unwrap();
+            assert_eq!(
+                restored["layout"]["single_column_full_width"].as_bool(),
+                Some(enabled)
+            );
+        }
+    }
+
+    #[test]
     fn plain_drag_action_defaults_and_round_trips() {
         let omitted: Config = toml::from_str("[behavior]").unwrap();
         assert_eq!(omitted.behavior.plain_drag_action, DragAction::Merge);
@@ -2897,6 +3052,99 @@ mod tests {
             toml::from_str("[glazewm_compat]\nenabled = true\nport = 17000").unwrap();
         let restored: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
         assert_eq!(restored.glazewm_compat, configured.glazewm_compat);
+    }
+
+    #[test]
+    fn gap_overflow_config_bounds_and_warnings() {
+        let fields = [
+            "layout.gap",
+            "layout.outer_gap_left",
+            "layout.outer_gap_right",
+            "layout.outer_gap_top",
+            "layout.outer_gap_bottom",
+            "layout.rows.gap",
+        ];
+        for (input, expected, warned) in [
+            (-1, 0, true),
+            (101, 101, false),
+            (65_535, 65_535, false),
+            (65_536, 65_535, true),
+            (i32::MAX, 65_535, true),
+        ] {
+            let mut config = Config::parse(&format!(
+                "[layout]
+                 gap = {input}
+                 outer_gap_left = {input}
+                 outer_gap_right = {input}
+                 outer_gap_top = {input}
+                 outer_gap_bottom = {input}
+                 [layout.rows]
+                 gap = {input}"
+            ))
+            .unwrap();
+            let warnings = config.validate();
+            let values = [
+                config.layout.gap,
+                config.layout.outer_gap_left,
+                config.layout.outer_gap_right,
+                config.layout.outer_gap_top,
+                config.layout.outer_gap_bottom,
+                config.layout.rows.gap,
+            ];
+            assert_eq!(values, [expected; 6], "input {input}");
+            for field in fields {
+                assert_eq!(
+                    warnings.iter().any(|warning| warning.field == field),
+                    warned,
+                    "input {input}, field {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gap_overflow_legacy_outer_gap_is_validated_after_migration() {
+        let mut config = Config::parse(
+            "[layout]
+outer_gap = 65536",
+        )
+        .unwrap();
+        let warnings = config.validate();
+        assert_eq!(
+            [
+                config.layout.outer_gap_left,
+                config.layout.outer_gap_right,
+                config.layout.outer_gap_top,
+                config.layout.outer_gap_bottom,
+            ],
+            [65_535; 4]
+        );
+        for field in [
+            "layout.outer_gap_left",
+            "layout.outer_gap_right",
+            "layout.outer_gap_top",
+            "layout.outer_gap_bottom",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.field == field),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn gap_overflow_raw_tab_reserve_saturates_before_scaling() {
+        let mut config = Config::default();
+        config.layout.gap = i32::MAX;
+        config.appearance.tab_strip_height = 32;
+        let params = crate::helpers::ScaledLayoutParams::from_config(
+            &config.layout,
+            &config.appearance,
+            1.0,
+            1920,
+            true,
+        );
+        assert_eq!(params.tab_strip_reserve_px, i32::MAX);
     }
 
     #[test]
@@ -2974,6 +3222,34 @@ mod tests {
         }
         let _: Config =
             toml::from_str(&leopardwm_ipc::config_template::render_default_config()).unwrap();
+    }
+
+    #[test]
+    fn focus_wrap_defaults_parses_and_reloads() {
+        let omitted: Config = toml::from_str("[behavior]").unwrap();
+        assert!(!omitted.behavior.focus_wrap);
+        assert_eq!(omitted.behavior.workspace_edge_wrap, WorkspaceEdgeWrap::Off);
+
+        let enabled: Config = toml::from_str("[behavior]\nfocus_wrap = true").unwrap();
+        assert!(enabled.behavior.focus_wrap);
+        assert_eq!(enabled.behavior.workspace_edge_wrap, WorkspaceEdgeWrap::Off);
+
+        let fixture = ConfigFileFixture::new();
+        let path = fixture.0.join("config.toml");
+        ConfigFile::default()
+            .save(&enabled, std::slice::from_ref(&path))
+            .unwrap();
+        let reloaded = Config::load_from_path(&path).unwrap();
+        assert!(reloaded.behavior.focus_wrap);
+        assert_eq!(
+            reloaded.behavior.workspace_edge_wrap,
+            WorkspaceEdgeWrap::Off
+        );
+
+        let json = serde_json::to_value(&reloaded).unwrap();
+        assert_eq!(json["behavior"]["focus_wrap"], true);
+        let round_tripped: Config = serde_json::from_value(json).unwrap();
+        assert!(round_tripped.behavior.focus_wrap);
     }
 
     #[test]
@@ -3505,6 +3781,67 @@ mod tests {
         let config = LayoutConfig::default();
         assert_eq!(config.default_column_width_px(1920), 626);
         assert_eq!(config.default_column_width_px(1922), 626);
+    }
+
+    #[test]
+    fn nonfinite_toml_presets_preserve_finite_entries_and_select_safe_widths() {
+        let source = r#"
+[layout]
+width_presets = [nan, 0.25, +inf, 0.75, -inf, 1.5]
+height_presets = [nan, -0.25, +inf, 0.5, -inf, 1.5]
+default_width_preset = 4
+secondary_default_width_preset = 2
+"#;
+        let mut config: Config = toml::from_str(source).unwrap();
+        let mut invalid_selection = config.clone();
+        invalid_selection.layout.default_width_preset = 1;
+        invalid_selection.layout.secondary_default_width_preset = Some(3);
+
+        let warnings = config.validate();
+        assert_eq!(config.layout.width_presets, [0.25, 0.75, 1.5]);
+        assert_eq!(config.layout.height_presets, [-0.25, 0.5, 1.5]);
+        for field in ["layout.width_presets", "layout.height_presets"] {
+            assert!(warnings.iter().any(|warning| warning.field == field));
+        }
+        assert_eq!(config.layout.default_width_preset, 2);
+        assert_eq!(config.layout.secondary_default_width_preset, Some(1));
+        assert_eq!(config.layout.default_width_fraction_for(true), 0.75);
+        assert_eq!(config.layout.default_width_fraction_for(false), 0.25);
+        assert_eq!(config.layout.default_column_width_px_for(1920, true), 1422);
+        assert_eq!(config.layout.default_column_width_px_for(1920, false), 467);
+
+        invalid_selection.validate();
+        assert_eq!(invalid_selection.layout.default_width_preset, 1);
+        assert_eq!(
+            invalid_selection.layout.secondary_default_width_preset,
+            None
+        );
+        assert_eq!(
+            invalid_selection.layout.default_width_fraction_for(true),
+            0.25
+        );
+        assert_eq!(
+            invalid_selection.layout.default_width_fraction_for(false),
+            0.25
+        );
+    }
+
+    #[test]
+    fn nonfinite_or_empty_toml_presets_use_existing_defaults() {
+        for list in ["[]", "[nan, +inf, -inf]"] {
+            let source = format!(
+                "[layout]\nwidth_presets = {list}\nheight_presets = {list}\ndefault_width_preset = 3\nsecondary_default_width_preset = 2\n"
+            );
+            let mut config: Config = toml::from_str(&source).unwrap();
+            let warnings = config.validate();
+            assert_eq!(config.layout.width_presets, [0.333, 0.5, 0.667]);
+            assert_eq!(config.layout.height_presets, [0.333, 0.5, 0.667]);
+            for field in ["layout.width_presets", "layout.height_presets"] {
+                assert!(warnings.iter().any(|warning| warning.field == field));
+            }
+            assert_eq!(config.layout.default_width_fraction_for(true), 0.667);
+            assert_eq!(config.layout.default_width_fraction_for(false), 0.5);
+        }
     }
 
     #[test]

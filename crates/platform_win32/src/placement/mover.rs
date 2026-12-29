@@ -19,6 +19,7 @@ struct Target {
     flags: SET_WINDOW_POS_FLAGS,
     frame_refresh: Option<u64>,
     generation: u64,
+    identity: Option<crate::window_identity::WindowIdentity>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +136,7 @@ pub(super) fn seal(entry: &DeferEntry) -> bool {
         flags: entry.flags & !SWP_ASYNCWINDOWPOS,
         frame_refresh: entry.frame_refresh,
         generation: slot.generation,
+        identity: entry.identity,
     };
     if state.in_flight != Some((window_id, lifetime))
         && slot.pending.is_none()
@@ -222,6 +224,7 @@ pub(super) fn submit(entry: &DeferEntry, generation: Option<u64>) {
         flags: entry.flags & !SWP_ASYNCWINDOWPOS,
         frame_refresh: entry.frame_refresh,
         generation,
+        identity: entry.identity,
     });
     if !state.ready.contains(&entry.window_id) {
         state.ready.push_back(entry.window_id);
@@ -246,7 +249,24 @@ fn run() {
     loop {
         let (window_id, lifetime, target, correction) = {
             let mut state = lock();
+            let mut waited = false;
             loop {
+                if !waited
+                    && !state.ready.is_empty()
+                    && state.ready.iter().all(|id| {
+                        state.slots.get(id).is_some_and(|slot| {
+                            slot.correction
+                                .is_some_and(|correction| correction.deadline.is_some())
+                        })
+                    })
+                {
+                    state = WAKE
+                        .wait_timeout(state, Duration::from_millis(10))
+                        .unwrap_or_else(|error| error.into_inner())
+                        .0;
+                    waited = true;
+                    continue;
+                }
                 if let Some(id) = state.ready.pop_front() {
                     let slot = state.slots.get_mut(&id).unwrap();
                     let correction = slot.correction.take().map(|mut correction| {
@@ -306,40 +326,60 @@ fn run() {
                 moved = true;
                 // A probe-to-hang race can stall this one mover, never the animation worker.
                 if let Some(target) = correction.and_then(|work| work.target).or(target) {
-                    crate::window_ops::record_set_window_pos(
-                        "placement::mover_apply",
-                        hwnd,
-                        target.flags,
-                    );
-                    if let Err(error) = unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            target.x,
-                            target.y,
-                            target.w,
-                            target.h,
-                            target.flags,
-                        )
-                    } {
-                        tracing::warn!(window_id, %error, "Placement mover could not apply target");
+                    let identity_ok = |target: Target| {
+                        target.identity.is_none_or(|id| {
+                            crate::window_identity::window_identity_matches(hwnd, id)
+                        })
+                    };
+                    if !identity_ok(target) {
+                        tracing::warn!(
+                            window_id,
+                            "Skipping deferred placement mover move: window identity changed"
+                        );
                     } else {
-                        if let Some(mark) = target.frame_refresh {
-                            super::clear_frame_refresh_at_target(
-                                window_id,
+                        crate::window_ops::record_set_window_pos(
+                            "placement::mover_apply",
+                            hwnd,
+                            target.flags,
+                        );
+                        let moved_result = identity_ok(target).then(|| unsafe {
+                            SetWindowPos(
                                 hwnd,
-                                mark,
-                                leopardwm_core_layout::Rect::new(
-                                    target.x, target.y, target.w, target.h,
-                                ),
+                                None,
+                                target.x,
+                                target.y,
+                                target.w,
+                                target.h,
                                 target.flags,
-                            );
-                        }
-                        if correction.is_some() {
-                            let mut rect = RECT::default();
-                            completed = unsafe { GetWindowRect(hwnd, &mut rect) }
-                                .ok()
-                                .map(|()| (target, rect));
+                            )
+                        });
+                        match moved_result {
+                            None => tracing::warn!(
+                                window_id,
+                                "Skipping deferred placement mover move: window identity changed"
+                            ),
+                            Some(Err(error)) => {
+                                tracing::warn!(window_id, %error, "Placement mover could not apply target");
+                            }
+                            Some(Ok(())) => {
+                                if let Some(mark) = target.frame_refresh {
+                                    super::clear_frame_refresh_at_target(
+                                        window_id,
+                                        hwnd,
+                                        mark,
+                                        leopardwm_core_layout::Rect::new(
+                                            target.x, target.y, target.w, target.h,
+                                        ),
+                                        target.flags,
+                                    );
+                                }
+                                if correction.is_some() {
+                                    let mut rect = RECT::default();
+                                    completed = unsafe { GetWindowRect(hwnd, &mut rect) }
+                                        .ok()
+                                        .map(|()| (target, rect));
+                                }
+                            }
                         }
                     }
                 } else {
@@ -486,6 +526,7 @@ mod tests {
             h: 240,
             layout_w: 320,
             layout_h: 240,
+            layout_y: 100,
             insets: (0, 0, 0, 0),
             inset_source: InsetSource::Fresh,
             inset_generation: 0,
@@ -494,6 +535,7 @@ mod tests {
             column_index: 0,
             offscreen_rect: None,
             frame_refresh: None,
+            identity: None,
         };
         let previously_started = lock().started;
         lock().started = true;
@@ -526,6 +568,56 @@ mod tests {
         assert!(
             !pending_after_return,
             "old-lifetime completion stranded the new landing"
+        );
+    }
+
+    // A correction retry on a handle that can never be valid must wait briefly
+    // instead of spinning SendMessageTimeoutW for the entire 2 s retry window.
+    #[test]
+    fn dead_handle_correction_retry_does_not_spin() {
+        if super::super::tests::run_in_placement_test_process(
+            "placement::mover::tests::dead_handle_correction_retry_does_not_spin",
+            |_| {},
+        ) {
+            return;
+        }
+        // Non-zero for window_id_to_hwnd, low 32 bits zero so Win32 rejects it
+        // as ERROR_INVALID_WINDOW_HANDLE (never HWND_BROADCAST like u64::MAX).
+        let window_id: u64 = 0x0001_0000_0000_0000;
+        let probes = || -> u64 {
+            let snap = crate::window_ops::snapshot();
+            let site_probes: u64 = snap
+                .sites
+                .iter()
+                .filter(|s| s.site == "placement::owner_answers_probe")
+                .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+                .sum();
+            site_probes + snap.invalid_hwnd_calls
+        };
+        let entry = DeferEntry::position_only(
+            HWND(window_id as *mut _),
+            window_id,
+            100,
+            100,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+        mark(window_id);
+        let before = probes();
+        let started = Instant::now();
+        assert!(seal(&entry));
+        while pending(window_id) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let elapsed = started.elapsed();
+        let delta = probes() - before;
+        let still_pending = pending(window_id);
+        forget(window_id);
+        assert!(!still_pending, "dead-handle correction never expired");
+        assert!(
+            delta < 500,
+            "dead-handle correction retry spun: {delta} probes in {elapsed:?}"
         );
     }
 }

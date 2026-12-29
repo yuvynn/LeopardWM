@@ -180,6 +180,12 @@ Most hotkeys use `Ctrl+Alt` as the base modifier. Layered pattern: base = focus,
 
 Punctuation bindings accept `-`, `=`, `,`, `.`, `[`, `]`, `;`, `/`, `` ` ``, `\`, and `'`, or the word tokens `Minus`, `Equals`, `Comma`, `Period`, `Bracket_Left`, `Bracket_Right`, `Semicolon`, `Slash`, `Backtick`, `Backslash`, and `Apostrophe`. Each punctuation binding matches the Windows virtual key for that symbol on a US English layout. On other keyboard layouts, that key can be in a different place. The Settings shortcut recorder saves the key you press on any layout, using its US-layout symbol as the saved name.
 
+In the config file, a hotkey can also name one side of a modifier: `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin` or `RWin`, for example `RAlt+H`. `Ctrl`, `Shift` and `Win` match either side, and `Alt` means left Alt, the same as `LAlt`. If a general and a one-sided hotkey match the same keys, the one-sided one wins.
+
+On keyboard layouts with AltGr, Windows reports AltGr as left Ctrl plus right Alt. `RAlt+H` still works there, but if `Ctrl+RAlt+H` is also set, that one wins. When an `RAlt` hotkey matches, it runs instead of typing the AltGr character. On other layouts, left Ctrl plus right Alt also triggers an `RAlt` hotkey when no hotkey with `Ctrl` matches.
+
+The Settings shortcut recorder does not record which side you press, and it ignores right Alt, so set these hotkeys in the config file. The PowerToys Shortcut Guide export skips one-sided hotkeys with a warning, except `LAlt`, which it exports as `Alt`.
+
 | Key | Action |
 |---|---|
 | `Ctrl+Alt+H/L/J/K` | Focus left / right / down / up |
@@ -236,6 +242,7 @@ Settings gesture menus:
 | `focus_floating` / `focus_tiling` | Focus the remembered floating window / return focus to the tiled layer |
 | `switch_focus_floating_tiling` | Switch focus between the floating and tiled layers |
 | `focus_row_up` / `focus_row_down` | Focus the row above / below |
+| `focus_monitor_next` | Focus the next monitor left to right, then top to bottom, wrapping around |
 | `move_window_to_row_up` / `move_window_to_row_down` | Move the focused window to the row above / below |
 | `scroll_left` / `scroll_right` | Move the strip viewport left / right by 100 px without changing focus |
 | `nudge_left` / `nudge_right` | Move a floating window or shift tiled windows left / right by `move_step` |
@@ -246,7 +253,7 @@ Settings gesture menus:
 `focus_prev`. Hold `[hotkeys].scroll_modifier` (Ctrl+Alt by default) while using
 the mouse wheel to run them. Set `[hotkeys] scroll_modifier = "none"` to turn
 modifier-wheel navigation off, or clear the scroll modifier in Settings. An
-empty or unrecognized config value falls back to Ctrl+Alt. This does not disable
+empty or unrecognized config value falls back to Ctrl+Alt. It accepts general modifiers (`Ctrl`, `Alt`, `Shift`, `Win`), not side-specific keys such as `LAlt` or `RCtrl`. This does not disable
 other wheel gestures or swipes. For small window moves instead, set:
 
 ```toml
@@ -408,6 +415,8 @@ To edit or add a catalog, see [Translating LeopardWM](CONTRIBUTING.md#translatin
 
 **Fit unfocused columns** — set `fit_unfocused = true` under `[layout]` to shrink a partially visible, unfocused column to the visible part of the viewport instead of letting it overflow onto a neighboring monitor. The column gets its normal width back when focused, so a 100% column is full-screen again. Columns narrower than 100 px after clipping, and columns fully off-screen, are left alone. Fitting is also skipped when an app's minimum width for the column is wider than the visible part. Default `false`. Config-only; works best with `centering_mode = "just_in_view"`. Set `focus_follows_mouse_skip_shrunk = true` under `[behavior]` to ignore hover focus on a column while it is shrunk (click it to focus and restore its width); a skipped window is not re-checked if it later scrolls to full width until the pointer leaves and returns.
 
+**Single column full width** — set `single_column_full_width = true` under `[layout]` to fill each row when it has one active tiled column. Its saved width returns when another active column opens; manually resizing it pauses filling until an active column opens or closes. Restarting LeopardWM also ends the manual resize pause. Minimized-only columns and floating windows do not count. Default `false`; config-only.
+
 **Per-monitor default width** — `default_width_preset` picks the width new columns open at. Set `secondary_default_width_preset` (1-based index into `width_presets`) under `[layout]` to use a different preset on every monitor that is not the primary one, for example `width_presets = [0.5, 1.0]` with `default_width_preset = 1` and `secondary_default_width_preset = 2` for half width on the primary monitor and full width elsewhere. Unset (default) keeps the same preset everywhere. Applies to newly opened columns; existing columns keep their width.
 
 **Taskbar buttons** — Settings → Behavior → Taskbar buttons, or `taskbar_buttons` under `[behavior]`, offers `"hide_offscreen"` (default, hide buttons on inactive workspaces and for tiled windows scrolled out of view), `"hide_inactive_workspaces"` (keep every button on each monitor's active workspace, even when scrolled out of view), and `"show_all"`. Floating and minimized windows keep their buttons on the active workspace; inactive workspaces hide all buttons unless `"show_all"` is selected. Sticky windows follow the active workspace. Changes apply on config reload without changing window placement. Existing `hide_offscreen_taskbar_buttons = true` / `false` maps to `"hide_offscreen"` / `"show_all"`; when both keys are present, `taskbar_buttons` wins. Settings saves only the new key.
@@ -447,6 +456,8 @@ Set `floating_above_tiled = true` under `[behavior]` or enable **Settings → Be
 Disabling the option, pausing, `lwm release-all-windows`, quitting and recovery (a crash, panic, sign-out, Ctrl+C or a watchdog restart) all take floating windows out of the always-on-top layer. On a crash or recovery, a floating window whose app is not responding leaves the layer once the app responds again. LeopardWM only demotes windows it made topmost, so topmost that an app or another tool set stays.
 
 Set `focus_crosses_monitors = true` or `move_crosses_monitors = true` under `[behavior]`, or enable the corresponding Settings toggles, to focus the neighboring monitor or move the focused column there when a tiled horizontal command reaches the strip edge. Both default to false; floating focus is unchanged. `lwm move-to-monitor` and the `move_to_monitor_*` hotkeys still move one window. These horizontal options are independent of `workspace_edge_wrap`, which only affects vertical navigation and moves.
+
+Set `focus_wrap = true` under `[behavior]` or enable **Settings → Behavior → Wrap horizontal focus** (off by default) to make `focus_left` and `focus_right` wrap between the first and last column of the current row. Floating windows wrap among themselves. When `focus_crosses_monitors` is also on, focus from a tiled column goes to a neighboring monitor first and wraps only when there is none in that direction. This is independent of `workspace_edge_wrap`.
 
 Set `workspace_edge_wrap` under `[behavior]` or in Settings to `"off"` (default) to leave edge focus and moves on the current workspace, `"wrap"` to switch or move to the adjacent workspace and wrap between 1 and 9, or `"clamp"` to stop at workspace 1 and 9. Legacy `true` and `false` still mean `"wrap"` and `"off"` respectively.
 
@@ -620,6 +631,20 @@ With `[behavior] focus_follows_mouse = true`, set `focus_lock_modifier` to `"Ctr
 | Watchdog log | `%LOCALAPPDATA%\leopardwm\logs\leopardwm-watchdog.log` (previous: `leopardwm-watchdog.old.log`) |
 | Gesture capture | `%LOCALAPPDATA%\leopardwm\logs\leopardwm-gesture-capture.log` |
 
+### Editor validation (opt-in)
+
+Editors that use [Taplo](https://taplo.tamasfe.dev/) (such as VS Code's Even Better TOML) can check and autocomplete `config.toml` against [`config.schema.json`](config.schema.json). Add this line to the top of your `config.toml` if you want it (new configs do not add it automatically):
+
+```toml
+#:schema https://raw.githubusercontent.com/jcardama/LeopardWM/main/config.schema.json
+```
+
+When config definitions or validation rules change, regenerate `config.schema.json` with:
+
+```powershell
+cargo test -p leopardwm-daemon --bin leopardwm config::config_schema::regenerate_config_schema -- --ignored --exact
+```
+
 ## Architecture
 
 LeopardWM is a Rust workspace with five crates:
@@ -756,23 +781,17 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Thanks to everyone who has helped shape LeopardWM.
 
-<a href="https://github.com/Mihir-Null" title="Mihir Talati"><img src="https://avatars.githubusercontent.com/u/86654551?v=4&s=96" width="72" alt="Mihir Talati" /></a><br />
-<a href="https://github.com/Mihir-Null"><b>Mihir Talati</b></a> (<a href="https://github.com/Mihir-Null">@Mihir-Null</a>)
-
-<a href="https://github.com/c3us-dev" title="Conner C"><img src="https://avatars.githubusercontent.com/u/209130198?v=4&s=96" width="72" alt="Conner C" /></a><br />
-<a href="https://github.com/c3us-dev"><b>Conner C</b></a> (<a href="https://github.com/c3us-dev">@c3us-dev</a>)
-
-<a href="https://github.com/bd-dxg" title="冰冻大西瓜"><img src="https://avatars.githubusercontent.com/u/34816426?v=4&s=96" width="72" alt="冰冻大西瓜" /></a><br />
-<a href="https://github.com/bd-dxg"><b>冰冻大西瓜</b></a> (<a href="https://github.com/bd-dxg">@bd-dxg</a>)
-
-<a href="https://github.com/ShawnChiu" title="Shawn"><img src="https://avatars.githubusercontent.com/u/147299642?v=4&s=96" width="72" alt="Shawn" /></a><br />
-<a href="https://github.com/ShawnChiu"><b>Shawn</b></a> (<a href="https://github.com/ShawnChiu">@ShawnChiu</a>)
-
-<a href="https://github.com/azumafuji" title="Dean Sellis"><img src="https://avatars.githubusercontent.com/u/393782?v=4&s=96" width="72" alt="Dean Sellis" /></a><br />
-<a href="https://github.com/azumafuji"><b>Dean Sellis</b></a> (<a href="https://github.com/azumafuji">@azumafuji</a>)
-
-<a href="https://github.com/vkravets" title="Vladimir Kravets"><img src="https://avatars.githubusercontent.com/u/985336?v=4&s=96" width="72" alt="Vladimir Kravets" /></a><br />
-<a href="https://github.com/vkravets"><b>Vladimir Kravets</b></a> (<a href="https://github.com/vkravets">@vkravets</a>)
+<table>
+  <tr>
+    <td align="center" valign="top" width="120"><a href="https://github.com/Mihir-Null"><img src="https://avatars.githubusercontent.com/u/86654551?v=4&s=144" width="72" alt="Mihir Talati" /><br /><sub><b>Mihir Talati</b></sub></a><br /><sub>@Mihir-Null</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/c3us-dev"><img src="https://avatars.githubusercontent.com/u/209130198?v=4&s=144" width="72" alt="Conner C" /><br /><sub><b>Conner C</b></sub></a><br /><sub>@c3us-dev</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/bd-dxg"><img src="https://avatars.githubusercontent.com/u/34816426?v=4&s=144" width="72" alt="冰冻大西瓜" /><br /><sub><b>冰冻大西瓜</b></sub></a><br /><sub>@bd-dxg</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/ShawnChiu"><img src="https://avatars.githubusercontent.com/u/147299642?v=4&s=144" width="72" alt="Shawn" /><br /><sub><b>Shawn</b></sub></a><br /><sub>@ShawnChiu</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/azumafuji"><img src="https://avatars.githubusercontent.com/u/393782?v=4&s=144" width="72" alt="Dean Sellis" /><br /><sub><b>Dean Sellis</b></sub></a><br /><sub>@azumafuji</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/vkravets"><img src="https://avatars.githubusercontent.com/u/985336?v=4&s=144" width="72" alt="Vladimir Kravets" /><br /><sub><b>Vladimir Kravets</b></sub></a><br /><sub>@vkravets</sub></td>
+    <td align="center" valign="top" width="120"><a href="https://github.com/bberka"><img src="https://avatars.githubusercontent.com/u/77205615?v=4&s=144" width="72" alt="Berkay Bayar" /><br /><sub><b>Berkay Bayar</b></sub></a><br /><sub>@bberka</sub></td>
+  </tr>
+</table>
 
 ## License
 

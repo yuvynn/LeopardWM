@@ -3,6 +3,10 @@ use crate::*;
 
 use crate::workspace::Workspace;
 
+fn screen_coordinate(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 impl Workspace {
     /// Calculate the sub-viewport rectangles for each row in the workspace.
     pub fn row_rects(&self, viewport: Rect) -> Vec<Rect> {
@@ -44,7 +48,7 @@ impl Workspace {
         }
 
         let mut rects = Vec::with_capacity(num_rows);
-        let mut cur_y = viewport.y + outer_top;
+        let mut cur_y = viewport.y.saturating_add(outer_top);
         for h in row_heights {
             rects.push(Rect::new(viewport.x, cur_y, viewport.width, h));
             cur_y = cur_y.saturating_add(h).saturating_add(row_gap);
@@ -69,18 +73,42 @@ impl Workspace {
         }
     }
 
-    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
-        let reserve = if column.is_tabbed() {
-            self.tab_strip_reserve_px.max(0)
+    fn effective_tab_strip_reserve(&self, column: &Column, row_height: i32) -> i32 {
+        if !column.is_tabbed() {
+            return 0;
+        }
+        let reserve = self.tab_strip_reserve_px.max(0);
+        if reserve > 0 && row_height.saturating_sub(reserve) >= reserve {
+            reserve
         } else {
             0
-        };
+        }
+    }
+
+    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
+        let reserve = self.effective_tab_strip_reserve(column, row_height);
         let usable_height = row_height.saturating_sub(reserve).max(0);
         let gaps = self
             .gap
             .max(0)
             .saturating_mul(count.saturating_sub(1) as i32);
         (reserve, (usable_height - gaps).max(0))
+    }
+
+    /// Whether the tabbed column at `(row_idx, col_idx)` currently keeps its tab strip reserve.
+    pub fn column_has_tab_strip_room(
+        &self,
+        row_idx: usize,
+        col_idx: usize,
+        viewport: Rect,
+    ) -> bool {
+        let Some(row_height) = self.row_rects(viewport).get(row_idx).map(|r| r.height) else {
+            return false;
+        };
+        let Some(column) = self.column_for_row(row_idx, col_idx) else {
+            return false;
+        };
+        self.effective_tab_strip_reserve(column, row_height) > 0
     }
 
     /// Height available to the tiled windows in this window's column.
@@ -113,16 +141,20 @@ impl Workspace {
             return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
         }
 
-        self.compute_non_fullscreen_placements(viewport, &offsets, true)
+        self.compute_non_fullscreen_placements(viewport, &offsets, true, viewport.width)
     }
 
     /// Compute placements for the ENTIRE strip, ignoring scroll: viewport
     /// left is pinned to 0 for all rows and the caller supplies a viewport wide enough
     /// for every column, so nothing is marked off-screen. Used by the
     /// workspace overview to miniaturize the whole strip.
-    pub fn placements_for_full_strip(&self, viewport: Rect) -> Vec<WindowPlacement> {
+    pub fn placements_for_full_strip(
+        &self,
+        viewport: Rect,
+        real_viewport_width: i32,
+    ) -> Vec<WindowPlacement> {
         let offsets = vec![0; self.rows.len()];
-        self.compute_non_fullscreen_placements(viewport, &offsets, false)
+        self.compute_non_fullscreen_placements(viewport, &offsets, false, real_viewport_width)
     }
 
     /// Compute non-fullscreen placements for specific viewport-left offsets per row.
@@ -132,19 +164,20 @@ impl Workspace {
         viewport: Rect,
         viewport_lefts: &[i32],
         allow_fit_unfocused: bool,
+        real_viewport_width: i32,
     ) -> Vec<WindowPlacement> {
         let mut placements = Vec::new();
         let row_rects = self.row_rects(viewport);
 
-        for (row_idx, row) in self.rows.iter().enumerate() {
+        for row_idx in 0..self.rows.len() {
             let row_rect = row_rects.get(row_idx).copied().unwrap_or(viewport);
             let viewport_left = viewport_lefts.get(row_idx).copied().unwrap_or(0);
             self.compute_row_placements(
                 row_idx,
-                row,
                 row_rect,
                 viewport_left,
                 allow_fit_unfocused,
+                real_viewport_width,
                 &mut placements,
             );
         }
@@ -170,12 +203,14 @@ impl Workspace {
     fn compute_row_placements(
         &self,
         row_idx: usize,
-        row: &WorkspaceRow,
         row_rect: Rect,
         viewport_left: i32,
         allow_fit_unfocused: bool,
+        real_viewport_width: i32,
         placements: &mut Vec<WindowPlacement>,
     ) {
+        self.single_column_manual_for_row(row_idx);
+        let row = &self.rows[row_idx];
         let gap = self.gap.max(0);
         let outer_left = self.outer_gap_left.max(0);
 
@@ -187,14 +222,16 @@ impl Workspace {
         let mut current_x: i32 = 0;
 
         for (col_idx, column) in row.columns.iter().enumerate() {
-            let eff_width = self.effective_column_width(column);
+            let eff_width = self.effective_column_width(row_idx, column, real_viewport_width);
 
             let col_strip_x = current_x;
             let col_strip_right = col_strip_x.saturating_add(eff_width);
 
             // Transform to screen coordinates:
             // strip_x → screen_x = strip_x - scroll_offset + row_rect.x + outer_left
-            let natural_screen_x = col_strip_x - viewport_left + row_rect.x + outer_left;
+            let natural_screen_x = i64::from(col_strip_x) - i64::from(viewport_left)
+                + i64::from(row_rect.x)
+                + i64::from(outer_left);
 
             let visibility = if col_strip_right <= viewport_left {
                 Visibility::OffScreenLeft
@@ -208,37 +245,37 @@ impl Workspace {
             // Fit against the row's resting scroll target so scroll animations keep a
             // steady width instead of resizing apps on every frame.
             let mut draw_width = eff_width;
-            let mut draw_screen_x = natural_screen_x;
+            let mut draw_screen_x = screen_coordinate(natural_screen_x);
             if allow_fit_unfocused
                 && self.fit_unfocused
                 && visibility == Visibility::Visible
                 && col_idx != row.focused_column
             {
-                let view_left = row_rect.x + outer_left;
-                let view_right = view_left.saturating_add(vis_w);
+                let view_left = i64::from(row_rect.x) + i64::from(outer_left);
+                let view_right = view_left + i64::from(vis_w);
                 let target_viewport_left = row
                     .active_animation
                     .as_ref()
                     .map_or(row.scroll_offset, |animation| animation.target())
                     .round() as i32;
-                let target_screen_x = col_strip_x - target_viewport_left + view_left;
+                let target_screen_x =
+                    i64::from(col_strip_x) - i64::from(target_viewport_left) + view_left;
                 let clipped_left = target_screen_x.max(view_left);
-                let clipped_right = target_screen_x.saturating_add(eff_width).min(view_right);
+                let clipped_right = (target_screen_x + i64::from(eff_width)).min(view_right);
                 let clipped_width = clipped_right - clipped_left;
                 let min_width = MIN_COLUMN_WIDTH.max(self.column_effective_min_width(column));
-                if clipped_width >= min_width && clipped_width < eff_width {
+                if clipped_width >= i64::from(min_width) && clipped_width < i64::from(eff_width) {
                     let left_trim = clipped_left - target_screen_x;
-                    draw_screen_x = natural_screen_x.saturating_add(left_trim);
-                    draw_width = clipped_width;
+                    draw_screen_x = screen_coordinate(natural_screen_x + left_trim);
+                    draw_width = clipped_width as i32;
                 }
             }
 
             let col_screen_x = match visibility {
-                Visibility::OffScreenRight => {
-                    natural_screen_x.max(row_rect.x.saturating_add(row_rect.width))
-                }
+                Visibility::OffScreenRight => screen_coordinate(natural_screen_x)
+                    .max(row_rect.x.saturating_add(row_rect.width)),
                 Visibility::OffScreenLeft => {
-                    natural_screen_x.min(row_rect.x.saturating_sub(eff_width))
+                    screen_coordinate(natural_screen_x).min(row_rect.x.saturating_sub(eff_width))
                 }
                 Visibility::Visible => draw_screen_x,
             };
@@ -299,7 +336,7 @@ impl Workspace {
                 .sum::<f64>()
                 .max(0.001);
 
-            let mut current_y = row_rect.y + column_top_reserve;
+            let mut current_y = row_rect.y.saturating_add(column_top_reserve);
             let mut allocated_height = 0;
 
             for (win_idx, &(_, window_id)) in visible_windows.iter().enumerate() {
@@ -343,7 +380,7 @@ impl Workspace {
         let Some(column) = self.rows.get(row_idx).and_then(|r| r.columns.get(col_idx)) else {
             return false;
         };
-        let full = self.effective_column_width(column);
+        let full = self.effective_column_width(row_idx, column, viewport.width);
         self.compute_placements_animated(viewport)
             .iter()
             .find(|p| p.window_id == window_id)
@@ -364,7 +401,9 @@ impl Workspace {
                 Some(anim) => {
                     let raw = anim.current_offset();
                     let clamped = if !self.center_past_edges && r.edge_alignment.is_none() {
-                        let max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0) as f64;
+                        let max_scroll =
+                            (self.total_width_for_row(row_idx, viewport.width) - vis_w).max(0)
+                                as f64;
                         let min_bound = 0.0_f64.min(anim.start_offset).min(anim.target_offset);
                         let max_bound = max_scroll.max(anim.start_offset).max(anim.target_offset);
                         raw.clamp(min_bound, max_bound)
@@ -381,7 +420,7 @@ impl Workspace {
             return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
         }
 
-        self.compute_non_fullscreen_placements(viewport, &offsets, true)
+        self.compute_non_fullscreen_placements(viewport, &offsets, true, viewport.width)
     }
 
     /// Compute placements when a window is fullscreen.
@@ -396,10 +435,16 @@ impl Workspace {
         viewport_lefts: &[i32],
     ) -> Vec<WindowPlacement> {
         if !self.contains_window(fs_wid) || self.minimized_windows.contains(&fs_wid) {
-            return self.compute_non_fullscreen_placements(viewport, viewport_lefts, true);
+            return self.compute_non_fullscreen_placements(
+                viewport,
+                viewport_lefts,
+                true,
+                viewport.width,
+            );
         }
 
-        let mut placements = self.compute_non_fullscreen_placements(viewport, viewport_lefts, true);
+        let mut placements =
+            self.compute_non_fullscreen_placements(viewport, viewport_lefts, true, viewport.width);
 
         for placement in &mut placements {
             if placement.window_id == fs_wid {

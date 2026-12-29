@@ -343,6 +343,10 @@ struct HotkeyState {
     /// when installation failed.
     hook: Option<KeyboardHookHandle>,
     mapping: HashMap<HotkeyId, IpcCommand>,
+    /// Binding generation of the binds `mapping` was built from. The hook
+    /// stamps it on every hotkey it emits, so a press queued before a reload
+    /// is told apart from one matched against the new binds.
+    generation: u64,
     requested_count: usize,
     /// Number of hotkeys the hook is matching (equals `requested_count` when
     /// the hook installed, 0 when it failed).
@@ -408,12 +412,6 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     let mouse_hook_handle = &mut *ctx.mouse_hook_handle;
     let keep_awake = ctx.keep_awake;
     let glazewm_compat = &mut *ctx.glazewm_compat;
-    // Drop both handles BEFORE setup_hotkeys rebuilds them: assignment drops the
-    // old HotkeyState last, so an unhook-then-reinstall must happen here or the
-    // keyboard hook's double-install guard would reject the new one.
-    let was_recording = hotkey_state.recording;
-    hotkey_state.handle = None;
-    hotkey_state.hook = None;
     let new_config = {
         let state = state.lock().await;
         state.config.clone()
@@ -422,11 +420,7 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     glazewm_compat
         .configure(&new_config.glazewm_compat, event_tx.clone())
         .await;
-    *hotkey_state = setup_hotkeys(&new_config, event_tx.clone());
-    if was_recording {
-        set_recording(true);
-        hotkey_state.recording = true;
-    }
+    apply_hotkey_config(hotkey_state, &new_config, event_tx);
     sync_mouse_hook(
         new_config.behavior.focus_follows_mouse,
         mouse_hook_handle,
@@ -458,6 +452,55 @@ async fn reload_config_and_hotkeys(ctx: &mut EventLoopCtx<'_>) {
     }
 }
 
+async fn finish_successful_config_reload(ctx: &mut EventLoopCtx<'_>) {
+    reload_config_and_hotkeys(ctx).await;
+    settings::push_reload_config(&ctx.state.lock().await.config);
+    info!("Hotkeys reloaded after config reload");
+}
+
+/// Point the daemon at `config`'s hotkeys. The installed hook is rebound in
+/// place, which keeps the key state it tracks across the reload: a hook
+/// reinstall would lose any key release that lands between the old hook and
+/// the new one. Only a missing hook, or one that no longer owns the keyboard,
+/// is rebuilt from scratch.
+fn apply_hotkey_config(
+    hotkey_state: &mut HotkeyState,
+    config: &Config,
+    event_tx: &mpsc::Sender<DaemonEvent>,
+) {
+    let resolved = resolve_hotkey_binds(config);
+    let rebound = hotkey_state
+        .hook
+        .as_ref()
+        .and_then(|hook| hook.rebind(resolved.binds.clone()));
+    let Some(generation) = rebound else {
+        let was_recording = hotkey_state.recording;
+        // Drop both handles BEFORE install_hotkeys rebuilds them: assignment drops
+        // the old HotkeyState last, so an unhook-then-reinstall must happen here
+        // or the keyboard hook's double-install guard would reject the new one.
+        hotkey_state.handle = None;
+        hotkey_state.hook = None;
+        *hotkey_state = install_hotkeys(resolved, event_tx.clone());
+        if was_recording {
+            set_recording(true);
+            hotkey_state.recording = true;
+        }
+        return;
+    };
+    // A reload used to recreate this window, so one that failed to open earlier
+    // is retried here.
+    if hotkey_state.handle.is_none() {
+        hotkey_state.handle = setup_system_event_handle();
+    }
+    let requested_count = resolved.binds.len();
+    log_hook_outcome(true, requested_count);
+    hotkey_state.mapping = resolved.mapping;
+    hotkey_state.generation = generation;
+    hotkey_state.requested_count = requested_count;
+    hotkey_state.registered_count = requested_count;
+    hotkey_state.failed_binds = resolved.failed_binds;
+}
+
 /// A parsed binding: its id, display string, modifiers, and virtual key.
 type BindInfo = (HotkeyId, String, Modifiers, u32);
 
@@ -481,6 +524,17 @@ fn protected_binds(bind_labels: &[BindInfo]) -> Vec<String> {
         .collect()
 }
 
+fn forward_keyboard_event(event: KeyboardHookEvent) -> DaemonEvent {
+    match event {
+        KeyboardHookEvent::Hotkey(event, foreground, generation) => {
+            DaemonEvent::Hotkey(event, foreground, generation)
+        }
+        KeyboardHookEvent::Recorded { modifiers, vk } => {
+            DaemonEvent::RecordedHotkey { modifiers, vk }
+        }
+    }
+}
+
 fn install_hotkey_hook(
     binds: Vec<HotkeyBind>,
     event_tx: mpsc::Sender<DaemonEvent>,
@@ -491,19 +545,17 @@ fn install_hotkey_hook(
                 .name("hotkey-fwd".to_string())
                 .spawn(move || {
                     while let Ok(event) = rx.recv() {
-                        let event = match event {
-                            KeyboardHookEvent::Hotkey(event) => DaemonEvent::Hotkey(event),
-                            KeyboardHookEvent::Recorded { modifiers, vk } => {
-                                DaemonEvent::RecordedHotkey { modifiers, vk }
-                            }
-                        };
+                        let event = forward_keyboard_event(event);
                         if event_tx.blocking_send(event).is_err() {
                             break;
                         }
                     }
                 })
             {
+                // Dropping the handle unhooks: a hook whose events nobody forwards
+                // must not stay installed, so a reload reinstalls it.
                 warn!("Failed to spawn hotkey-fwd thread: {}", e);
+                return None;
             }
             Some(handle)
         }
@@ -528,13 +580,14 @@ fn setup_input_hooks(
             handle: setup_system_event_handle(),
             hook: None,
             mapping: HashMap::new(),
+            generation: 0,
             requested_count: 0,
             registered_count: 0,
             failed_binds: Vec::new(),
             recording: false,
         }
     } else {
-        setup_hotkeys(config, event_tx)
+        install_hotkeys(resolve_hotkey_binds(config), event_tx)
     };
     let mouse_presses = match leopardwm_platform_win32::install_mouse_press_hook() {
         Ok(handle) => Some(handle),
@@ -559,7 +612,15 @@ fn setup_system_event_handle() -> Option<leopardwm_platform_win32::SystemEventHa
     }
 }
 
-fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> HotkeyState {
+/// What a config asks the keyboard hook to match.
+struct ResolvedHotkeys {
+    binds: Vec<HotkeyBind>,
+    mapping: HashMap<HotkeyId, IpcCommand>,
+    /// Binds Windows reserves below the hook, in display form.
+    failed_binds: Vec<String>,
+}
+
+fn resolve_hotkey_binds(config: &Config) -> ResolvedHotkeys {
     let resolved = hotkey_resolution::resolve_hotkeys(&config.hotkeys);
     let mut binds: Vec<HotkeyBind> = Vec::new();
     let mut mapping = HashMap::new();
@@ -572,6 +633,9 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
             log_text::text(&issue.action_id),
             log_text::text(&issue.message)
         );
+    }
+    for overlap in &resolved.overlaps {
+        info!("Hotkey overlap: {}", log_text::text(overlap));
     }
     // Include blocked F-key triggers to preserve the hook's modifier mask.
     // Resolution already deduplicated physical IDs, including across aliases.
@@ -589,6 +653,40 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         mapping.insert(id, entry.command);
         bind_labels.push((id, entry.binding, modifiers, vk));
     }
+
+    let failed_binds = protected_binds(&bind_labels);
+    if !failed_binds.is_empty() {
+        warn!(
+            "These hotkeys are reserved by Windows and can't be intercepted: {}",
+            log_text::text(failed_binds.join(", "))
+        );
+    }
+    ResolvedHotkeys {
+        binds,
+        mapping,
+        failed_binds,
+    }
+}
+
+fn log_hook_outcome(installed: bool, requested_count: usize) {
+    if installed && requested_count == 0 {
+        info!("Keyboard hook installed in pass-through mode for Settings recording");
+    } else if installed {
+        info!(
+            "Matching {} global hotkeys via the keyboard hook",
+            requested_count
+        );
+    } else {
+        warn!("Keyboard hook unavailable; global shortcuts are disabled.");
+    }
+}
+
+fn install_hotkeys(resolved: ResolvedHotkeys, event_tx: mpsc::Sender<DaemonEvent>) -> HotkeyState {
+    let ResolvedHotkeys {
+        binds,
+        mapping,
+        failed_binds,
+    } = resolved;
     let requested_count = binds.len();
 
     // The system-event window (display/work-area/power/session-end) is
@@ -601,31 +699,18 @@ fn setup_hotkeys(config: &Config, event_tx: mpsc::Sender<DaemonEvent>) -> Hotkey
         );
     }
 
-    let failed_binds = protected_binds(&bind_labels);
-    if !failed_binds.is_empty() {
-        warn!(
-            "These hotkeys are reserved by Windows and can't be intercepted: {}",
-            log_text::text(failed_binds.join(", "))
-        );
-    }
-
     let hook = install_hotkey_hook(binds, event_tx);
+    log_hook_outcome(hook.is_some(), requested_count);
+    let generation = hook
+        .as_ref()
+        .map_or(0, KeyboardHookHandle::initial_binding_generation);
     let registered_count = if hook.is_some() { requested_count } else { 0 };
-    if hook.is_some() && requested_count == 0 {
-        info!("Keyboard hook installed in pass-through mode for Settings recording");
-    } else if hook.is_some() {
-        info!(
-            "Matching {} global hotkeys via the keyboard hook",
-            requested_count
-        );
-    } else {
-        warn!("Keyboard hook unavailable; global shortcuts are disabled.");
-    }
 
     HotkeyState {
         handle,
         hook,
         mapping,
+        generation,
         requested_count,
         registered_count,
         failed_binds,
@@ -653,6 +738,7 @@ async fn run_shutdown_cleanup(
 
     let (managed_window_ids, pending_apply_workers, apply_timeout) = {
         let mut state = state.lock().await;
+        state.skip_orderly_quit_recovery = mode == ShutdownMode::PanicRevert;
         // Restore WS_MAXIMIZEBOX before visibility recovery so Windows allows resize
         state.restore_snap_for_all_windows();
         let pending_apply_workers = state.begin_shutdown_or_revert();
@@ -692,7 +778,16 @@ async fn run_shutdown_cleanup(
         );
         leopardwm_platform_win32::restore_maximizebox_panic_recovery();
     }
-    run_visibility_recovery_pass(&managed_window_ids, mode.label());
+    let run_recovery = async |label: &str| {
+        if mode == ShutdownMode::Graceful {
+            let (current_managed, stale_managed) =
+                state.lock().await.managed_window_ids_for_orderly_quit();
+            run_orderly_quit_visibility_recovery(&current_managed, &stale_managed, label);
+        } else {
+            run_visibility_recovery_pass(&managed_window_ids, label);
+        }
+    };
+    run_recovery(mode.label()).await;
 
     if !pending_workers.is_empty() {
         for attempt in 1..=SHUTDOWN_RECOVERY_RETRY_ATTEMPTS {
@@ -708,7 +803,7 @@ async fn run_shutdown_cleanup(
                 SHUTDOWN_RECOVERY_RETRY_ATTEMPTS,
                 timed_out_workers.max(pending_workers.len())
             );
-            run_visibility_recovery_pass(&managed_window_ids, mode.label());
+            run_recovery(mode.label()).await;
             if pending_workers.is_empty() {
                 break;
             }
@@ -725,7 +820,7 @@ async fn run_shutdown_cleanup(
             let _ = join_with_timeout(worker, SHUTDOWN_FINAL_JOIN_TIMEOUT);
         }
         pending_workers.retain(Option::is_some);
-        run_visibility_recovery_pass(&managed_window_ids, mode.label());
+        run_recovery(mode.label()).await;
         if !pending_workers.is_empty() {
             warn!(
                 "{} timed-out apply worker(s) still running after final {} bounded joins ({} ms each); exiting without detached recovery threads",
@@ -759,8 +854,20 @@ async fn stop_animation_worker_and_run_recovery(
     // dequeue buffered frames — those are no-ops only because
     // begin_shutdown_or_revert latched apply_worker_cancelled. Async
     // SWP_ASYNCWINDOWPOS work and timed-out apply workers may still complete.
-    let managed_window_ids = state.lock().await.all_managed_window_ids();
-    run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
+    let state = state.lock().await;
+    if !state.skip_orderly_quit_recovery {
+        let (managed_windows, stale_managed_ids) = state.managed_window_ids_for_orderly_quit();
+        drop(state);
+        run_orderly_quit_visibility_recovery(
+            &managed_windows,
+            &stale_managed_ids,
+            "post-animation-worker",
+        );
+    } else {
+        let managed_window_ids = state.all_managed_window_ids();
+        drop(state);
+        run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
+    }
 }
 
 /// Reposition the resize overlay directly on a DwmFlush-aligned thread to avoid
@@ -1558,13 +1665,13 @@ fn gesture_hook_change(installed: bool, enabled: bool, retry_install: bool) -> G
 }
 
 fn forward_gestures(
-    receiver: std::sync::mpsc::Receiver<GestureEvent>,
+    receiver: std::sync::mpsc::Receiver<leopardwm_platform_win32::GestureInput>,
     sender: mpsc::Sender<DaemonEvent>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
-    while let Ok(event) = receiver.recv() {
-        let mut event = DaemonEvent::Gesture(event);
+    while let Ok((event, foreground)) = receiver.recv() {
+        let mut event = DaemonEvent::Gesture(event, foreground);
         let mut backpressured = false;
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -1983,9 +2090,7 @@ async fn handle_ipc_command(
     };
 
     if is_reload && matches!(response, IpcResponse::Ok) {
-        reload_config_and_hotkeys(ctx).await;
-        settings::push_reload_config(&ctx.state.lock().await.config);
-        info!("Hotkeys reloaded after config reload");
+        finish_successful_config_reload(ctx).await;
     }
 
     if responder.send(response).is_err() {
@@ -2045,7 +2150,7 @@ async fn handle_ipc_command(
 fn schedule_mouse_focus(
     timer: &mut Option<tokio::task::JoinHandle<()>>,
     event_tx: &tokio::sync::mpsc::Sender<DaemonEvent>,
-    hwnd: u64,
+    target: events::FocusFollowsMouseTarget,
     delay_ms: u32,
     locked: bool,
     generation: u64,
@@ -2065,10 +2170,7 @@ fn schedule_mouse_focus(
         }
         let _ = focus_tx
             .send(DaemonEvent::FocusFollowsMouse(
-                events::FocusFollowsMouseRequest {
-                    window_id: hwnd,
-                    generation,
-                },
+                events::FocusFollowsMouseRequest { target, generation },
             ))
             .await;
     }));
@@ -2127,7 +2229,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
         }));
         return;
     }
-    if let WindowEvent::MouseEnterWindow(hwnd, locked) = win_event {
+    if let WindowEvent::MouseEnterWindow(hwnd, locked, hover_id) = win_event {
         let (enabled, delay_ms, generation) = {
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
@@ -2143,7 +2245,30 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             schedule_mouse_focus(
                 ctx.focus_follows_mouse_timer,
                 ctx.event_tx,
-                hwnd,
+                events::FocusFollowsMouseTarget::Window(hwnd, hover_id),
+                delay_ms,
+                locked,
+                generation,
+                leopardwm_platform_win32::focus_lock_blocks_focus,
+            );
+        }
+    } else if let WindowEvent::MouseEnterEmptyMonitor(monitor_id, locked) = win_event {
+        let (enabled, delay_ms, generation) = {
+            let mut state = ctx.state.lock().await;
+            state.focus_follows_mouse_generation =
+                state.focus_follows_mouse_generation.wrapping_add(1);
+            (
+                state.config.behavior.focus_follows_mouse,
+                state.config.behavior.focus_follows_mouse_delay_ms,
+                state.focus_follows_mouse_generation,
+            )
+        };
+
+        if enabled {
+            schedule_mouse_focus(
+                ctx.focus_follows_mouse_timer,
+                ctx.event_tx,
+                events::FocusFollowsMouseTarget::EmptyMonitor(monitor_id),
                 delay_ms,
                 locked,
                 generation,
@@ -2167,6 +2292,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             if let WindowEvent::Uncloaked(hwnd, _) = win_event {
                 if !state.has_pending_uncloak_retry(hwnd) {
+                    state.handle_window_event(win_event);
                     return;
                 }
             }
@@ -2253,11 +2379,136 @@ fn handle_recorded_hotkey(hotkey_state: &mut HotkeyState, modifiers: Modifiers, 
     }
 }
 
+fn input_targets_focused_window(cmd: &IpcCommand) -> bool {
+    use IpcCommand::*;
+    matches!(
+        cmd,
+        MoveColumnLeft
+            | MoveColumnRight
+            | MoveColumnToStart
+            | MoveColumnToEnd
+            | MoveWindowLeft
+            | MoveWindowRight
+            | ExpelToLeft
+            | ExpelToRight
+            | ConsumeFromLeft
+            | ConsumeFromRight
+            | MoveWindowUp
+            | MoveWindowDown
+            | MoveWindowToRowUp
+            | MoveWindowToRowDown
+            | MoveWindowToMonitorLeft
+            | MoveWindowToMonitorRight
+            | MoveWindowToMonitorUp
+            | MoveWindowToMonitorDown
+            | Resize { .. }
+            | NudgeLeft
+            | NudgeRight
+            | CloseWindow
+            | ToggleFloating
+            | Float
+            | Tile
+            | ToggleFullscreen
+            | ScratchpadStash
+            | ToggleSticky
+            | SetColumnWidth { .. }
+            | CenterColumn
+            | AlignColumnLeft
+            | AlignColumnRight
+            | MaximizeColumn
+            | CycleWidth
+            | CycleWidthUp
+            | CycleWidthDown
+            | CycleHeight
+            | CycleHeightUp
+            | CycleHeightDown
+            | EqualizeColumnHeights
+            | MoveToWorkspace { .. }
+            | MoveToWorkspacePrev
+            | MoveToWorkspaceNext
+            | ToggleTabbed
+    )
+}
+
+fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u64>) -> bool {
+    if !input_targets_focused_window(cmd)
+        || (matches!(cmd, IpcCommand::NudgeLeft | IpcCommand::NudgeRight)
+            && state.focused_floating_window().is_none())
+    {
+        return true;
+    }
+    #[cfg(test)]
+    let current = state.injected_foreground_hwnd.flatten();
+    #[cfg(not(test))]
+    let current = leopardwm_platform_win32::get_foreground_window();
+    if matches!(
+        cmd,
+        IpcCommand::MoveToWorkspace { .. }
+            | IpcCommand::MoveToWorkspacePrev
+            | IpcCommand::MoveToWorkspaceNext
+    ) {
+        if let Some(drag) = state.detached_float_preview() {
+            return captured == Some(drag.hwnd) && current == Some(drag.hwnd);
+        }
+    }
+    let target = state.focused_command_target();
+    let workspace_move_target = if matches!(
+        cmd,
+        IpcCommand::MoveToWorkspace { .. }
+            | IpcCommand::MoveToWorkspacePrev
+            | IpcCommand::MoveToWorkspaceNext
+            | IpcCommand::MoveWindowUp
+            | IpcCommand::MoveWindowDown
+            | IpcCommand::MoveWindowToMonitorLeft
+            | IpcCommand::MoveWindowToMonitorRight
+            | IpcCommand::MoveWindowToMonitorUp
+            | IpcCommand::MoveWindowToMonitorDown
+    ) {
+        state.workspace_move_target()
+    } else {
+        target
+    };
+    captured.is_some()
+        && captured == current
+        && captured == target
+        && captured == workspace_move_target
+        && (!matches!(cmd, IpcCommand::ToggleSticky)
+            || state
+                .previous_focused_hwnd
+                .is_none_or(|hwnd| Some(hwnd) == captured))
+}
+
+fn handle_input_command(
+    state: &mut AppState,
+    cmd: IpcCommand,
+    captured: Option<u64>,
+) -> Option<IpcResponse> {
+    if matches!(cmd, IpcCommand::ToggleIgnore) {
+        let (Some(current), true) = state.departing_foreground_evidence()? else {
+            return None;
+        };
+        if captured != Some(current)
+            || (state.find_window_workspace(current).is_some()
+                && state.focused_command_target() != Some(current))
+        {
+            return None;
+        }
+        return Some(state.with_icon_refresh_scope(|state| state.toggle_ignore_hwnd(current)));
+    }
+    input_command_allowed(state, &cmd, captured).then(|| state.handle_command(cmd))
+}
+
 /// Handle a global hotkey press; returns true when the daemon should shut down.
 async fn handle_hotkey_event(
     ctx: &mut EventLoopCtx<'_>,
     hotkey_event: leopardwm_platform_win32::HotkeyEvent,
+    foreground: Option<u64>,
+    generation: u64,
 ) -> bool {
+    if generation != ctx.hotkey_state.generation {
+        debug!("Discarding hotkey from an old hook installation");
+        return false;
+    }
     let mut requested_shutdown: Option<ShutdownMode> = None;
     let (should_animate, is_resize, column_rect, hint_duration) =
         if let Some(cmd) = ctx.hotkey_state.mapping.get(&hotkey_event.id).cloned() {
@@ -2267,19 +2518,28 @@ async fn handle_hotkey_event(
                 (false, false, None, 200)
             } else {
                 let is_resize = matches!(cmd, IpcCommand::Resize { .. });
-                let mut state = ctx.state.lock().await;
-                let response = state.handle_command(cmd);
-                if let IpcResponse::Error { message } = response {
-                    warn!("Hotkey command failed: {}", log_text::text(message));
-                }
-                let animating = state.is_animating();
-
-                let rect = if is_resize && state.config.snap_hints.enabled {
-                    state.get_focused_column_rect()
-                } else {
-                    None
+                let is_reload = matches!(cmd, IpcCommand::Reload);
+                let (animating, rect, duration, reloaded) = {
+                    let mut state = ctx.state.lock().await;
+                    let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
+                        return false;
+                    };
+                    let reloaded = is_reload && matches!(response, IpcResponse::Ok);
+                    if let IpcResponse::Error { message } = response {
+                        warn!("Hotkey command failed: {}", log_text::text(message));
+                    }
+                    let animating = state.is_animating();
+                    let rect = if is_resize && state.config.snap_hints.enabled {
+                        state.get_focused_column_rect()
+                    } else {
+                        None
+                    };
+                    let duration = state.config.snap_hints.duration_ms;
+                    (animating, rect, duration, reloaded)
                 };
-                let duration = state.config.snap_hints.duration_ms;
+                if reloaded {
+                    finish_successful_config_reload(ctx).await;
+                }
 
                 (animating, is_resize, rect, duration)
             }
@@ -2358,7 +2618,11 @@ fn diagnose_gesture_dispatch(event: GestureEvent, command: &str) -> GestureComma
 }
 
 /// Handle a touchpad/scroll gesture; returns true when the daemon should shut down.
-async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: GestureEvent) -> bool {
+async fn handle_gesture_event(
+    ctx: &mut EventLoopCtx<'_>,
+    gesture_event: GestureEvent,
+    foreground: Option<u64>,
+) -> bool {
     let gesture_config = {
         let state = ctx.state.lock().await;
         state.config.gestures.clone()
@@ -2394,7 +2658,9 @@ async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: Gesture
             }
             {
                 let mut state = ctx.state.lock().await;
-                let response = state.handle_command(cmd);
+                let Some(response) = handle_input_command(&mut state, cmd, foreground) else {
+                    return false;
+                };
                 if let IpcResponse::Error { message } = response {
                     warn!("Gesture command failed: {}", log_text::text(message));
                 }
@@ -2589,9 +2855,7 @@ async fn handle_tray_event(ctx: &mut EventLoopCtx<'_>, tray_event: tray::TrayEve
             };
 
             if matches!(response, IpcResponse::Ok) {
-                reload_config_and_hotkeys(ctx).await;
-                settings::push_reload_config(&ctx.state.lock().await.config);
-                info!("Hotkeys reloaded after tray config reload");
+                finish_successful_config_reload(ctx).await;
             } else if let IpcResponse::Error { message } = response {
                 warn!("Reload failed: {}", log_text::text(message));
             }
@@ -2849,14 +3113,21 @@ fn spawn_periodic_ticker(event_tx: &mpsc::Sender<DaemonEvent>) {
     });
 }
 
-async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
-    let mut state = ctx.state.lock().await;
+fn run_periodic_checks(state: &mut AppState) -> bool {
     if state.topmost_recheck {
         state.reconcile_floating_topmost(true);
     }
+    state.retry_pending_unresponsive_focus();
     let focus_changed = state.check_tracked_focus_liveness();
     let moves_checked = state.recheck_deferred_window_moves();
-    if !focus_changed && !moves_checked {
+    let scratchpad_rechecked = state.recheck_hidden_scratchpad_park();
+    let inactive_rechecked = state.recheck_inactive_workspace_parks();
+    focus_changed || moves_checked || scratchpad_rechecked || inactive_rechecked
+}
+
+async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
+    let mut state = ctx.state.lock().await;
+    if !run_periodic_checks(&mut state) {
         return;
     }
     if state.overview_open {
@@ -3374,10 +3645,13 @@ async fn handle_overview_event(
             window_id,
             forward,
             generation,
+            binding_generation,
         } => {
+            let binding_current =
+                binding_generation.is_none_or(|bound| bound == ctx.hotkey_state.generation);
             let mut s = ctx.state.lock().await;
             if let IpcResponse::Error { message } =
-                s.move_overview_window(window_id, forward, generation)
+                s.move_overview_window(window_id, forward, generation, binding_current)
             {
                 warn!("Overview window move failed: {}", log_text::text(message));
             }
@@ -3688,12 +3962,15 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                     state.show_border(hwnd);
                 }
             }
+            state.refresh_live_reorder_drag_hint();
         }
-        if running || state.is_animating() {
+        let still_animating = if running || state.is_animating() {
             matches!(state.send_animation_frame(ctx.animation_worker), Ok(true))
         } else {
             false
-        }
+        };
+        flush_drag_hint(&mut state, ctx.snap_hint_overlay);
+        still_animating
     };
     if !still_animating {
         *ctx.animation_active = false;
@@ -3882,41 +4159,78 @@ async fn handle_focus_follows_mouse(
     if request.generation != state.focus_follows_mouse_generation {
         return;
     }
-    let window_id = request.window_id;
     if state.config.behavior.focus_follows_mouse
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
-        // Last gate before forcing foreground: the debounce may have elapsed
-        // after the cursor moved off this window without a cancel reaching us
-        // (window closed mid-delay, or an event we never got). Skip unless the
-        // cursor is still over it, so we never flash a stale window's taskbar
-        // button.
         #[cfg(not(test))]
-        if !leopardwm_platform_win32::cursor_is_over_window(window_id) {
-            return;
-        }
-        // An unmanaged dialog/popup that belongs to this window (e.g. a modal
-        // save or confirm dialog) currently has focus. Foregrounding its parent
-        // would bury the dialog and re-scroll the layout, so leave focus alone.
-        // Skip when the foreground window is managed by LeopardWM so a managed
-        // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
-        // never blocks hovering sibling windows of the same app.
-        #[cfg(not(test))]
-        if let Some(fg) = leopardwm_platform_win32::get_foreground_window() {
+        let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
+        #[cfg(test)]
+        let foreground_hwnd = None;
+        // System popups can dismiss on focus loss without an owner link.
+        if let Some(fg) = foreground_hwnd {
             if state.find_window_workspace(fg).is_none()
-                && leopardwm_platform_win32::is_popup_of(fg, window_id)
+                && leopardwm_platform_win32::is_transient_system_popup(fg)
             {
                 return;
             }
         }
-        let applied = state.apply_focus_follows_mouse(window_id);
-        if applied && state.is_animating() && !*ctx.animation_active {
-            kick_animation_locked(
-                &mut state,
-                ctx.animation_worker,
-                ctx.animation_active,
-                ctx.last_frame_instant,
-            );
+        match request.target {
+            events::FocusFollowsMouseTarget::Window(window_id, hover_id) => {
+                // Last gate before forcing foreground: the debounce may have elapsed
+                // after the cursor moved off this window without a cancel reaching us
+                // (window closed mid-delay, or an event we never got). Skip unless the
+                // cursor is still over it, so we never flash a stale window's taskbar
+                // button.
+                #[cfg(not(test))]
+                if !leopardwm_platform_win32::cursor_is_over_window(window_id) {
+                    return;
+                }
+                // An unmanaged dialog/popup that belongs to this window (e.g. a modal
+                // save or confirm dialog) currently has focus. Foregrounding its parent
+                // would bury the dialog and re-scroll the layout, so leave focus alone.
+                // Skip when the foreground window is managed by LeopardWM so a managed
+                // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
+                // never blocks hovering sibling windows of the same app.
+                if let Some(fg) = foreground_hwnd {
+                    if state.find_window_workspace(fg).is_none()
+                        && leopardwm_platform_win32::is_popup_of(fg, window_id)
+                    {
+                        return;
+                    }
+                }
+                let applied = state.apply_focus_follows_mouse_for_hover(window_id, hover_id);
+                if applied && state.is_animating() && !*ctx.animation_active {
+                    kick_animation_locked(
+                        &mut state,
+                        ctx.animation_worker,
+                        ctx.animation_active,
+                        ctx.last_frame_instant,
+                    );
+                }
+            }
+            events::FocusFollowsMouseTarget::EmptyMonitor(monitor_id) => {
+                #[cfg(not(test))]
+                if !leopardwm_platform_win32::cursor_is_over_monitor_desktop(monitor_id) {
+                    return;
+                }
+                if state.apply_focus_follows_mouse_monitor(monitor_id, foreground_hwnd) {
+                    if let Some(ref mgr) = ctx.tray_manager {
+                        let wc = state.all_managed_window_ids().len();
+                        let mc = state.monitors.len();
+                        let aws = (state.active_workspace_idx(state.focused_monitor) + 1) as u8;
+                        mgr.update_tooltip(
+                            wc,
+                            mc,
+                            state.paused,
+                            Some((
+                                ctx.hotkey_state.registered_count,
+                                ctx.hotkey_state.requested_count,
+                            )),
+                            aws,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -4220,6 +4534,34 @@ fn notify_rejected_config() {
     }
 }
 
+fn acquire_window_ownership(timeout: std::time::Duration) -> Result<()> {
+    // The mutex guard is thread-bound, so keep its owner parked until process exit.
+    let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        match leopardwm_platform_win32::window_owner_lock::acquire(timeout) {
+            Ok(guard) => {
+                if owner_tx.send(Ok(())).is_ok() {
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                drop(guard);
+            }
+            Err(err) => {
+                let _ = owner_tx.send(Err(err));
+            }
+        }
+    });
+    match owner_rx.recv()? {
+        Ok(()) => {}
+        Err(leopardwm_platform_win32::window_owner_lock::AcquireError::TimedOut) => {
+            anyhow::bail!("window recovery is still running");
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -4235,6 +4577,8 @@ async fn main() -> Result<()> {
         );
         std::process::exit(1);
     }
+
+    acquire_window_ownership(std::time::Duration::from_secs(5))?;
 
     // `logging` keeps the recording guard alive until main returns.
     let (config, config_warnings, _gesture_capture, logging) = bootstrap_config()?;
@@ -4428,6 +4772,7 @@ async fn main() -> Result<()> {
 
     loop {
         let Some(event) = event_rx.recv().await else {
+            state.lock().await.skip_orderly_quit_recovery = true;
             break;
         };
         let topmost = floating_topmost::AfterEvent::before(&event, *ctx.animation_active);
@@ -4442,16 +4787,16 @@ async fn main() -> Result<()> {
                 }
             }
             DaemonEvent::WindowEvent(win_event) => process_window_event(&mut ctx, win_event).await,
-            DaemonEvent::Hotkey(hotkey_event) => {
-                if handle_hotkey_event(&mut ctx, hotkey_event).await {
+            DaemonEvent::Hotkey(hotkey_event, foreground, generation) => {
+                if handle_hotkey_event(&mut ctx, hotkey_event, foreground, generation).await {
                     break;
                 }
             }
             DaemonEvent::RecordedHotkey { modifiers, vk } => {
                 handle_recorded_hotkey(ctx.hotkey_state, modifiers, vk);
             }
-            DaemonEvent::Gesture(gesture_event) => {
-                if handle_gesture_event(&mut ctx, gesture_event).await {
+            DaemonEvent::Gesture(gesture_event, foreground) => {
+                if handle_gesture_event(&mut ctx, gesture_event, foreground).await {
                     break;
                 }
             }

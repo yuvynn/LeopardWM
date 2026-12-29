@@ -8,6 +8,14 @@ use leopardwm_core_layout::{workspace::state::default_floating_size, Rect, Visib
 use leopardwm_platform_win32::{find_monitor_for_rect, is_shift_key_pressed, MonitorId};
 use tracing::{debug, info, warn};
 
+pub(crate) fn drag_cursor_position(rect: &Rect) -> (i32, i32) {
+    leopardwm_platform_win32::get_cursor_pos()
+        .unwrap_or_else(|| (rect.x + rect.width / 2, rect.y + rect.height / 2))
+}
+
+#[derive(Debug)]
+pub(crate) struct ReplacedDragSource;
+
 impl AppState {
     /// Remove the drag placeholder window from all workspaces on all monitors.
     pub(crate) fn clear_drag_placeholder(&mut self) -> bool {
@@ -57,7 +65,7 @@ impl AppState {
                     .map(|(_, col, _)| col)
             })
         };
-        match resolved_col {
+        let inserted = match resolved_col {
             Some(col) => {
                 let source_column = ws.rows()[row].column(col).unwrap();
                 let selected_peer = tracked_focus.filter(|&hwnd| source_column.contains(hwnd));
@@ -154,24 +162,82 @@ impl AppState {
                 }
                 inserted
             }
+        };
+        if inserted && drag.source_single_column_manual {
+            if let Some((row, col, _)) = ws.find_window_location_rc(drag.hwnd) {
+                ws.restore_single_column_manual(row, col);
+            }
         }
+        inserted
     }
 
-    pub(crate) fn restore_removed_drag_source(&mut self, drag: &DragState) {
-        if drag.removed_from_source
-            && drag.is_tiled
-            && leopardwm_platform_win32::is_valid_window(drag.hwnd)
+    pub(crate) fn restore_removed_drag_source(
+        &mut self,
+        drag: &DragState,
+    ) -> Result<bool, ReplacedDragSource> {
+        if !drag.removed_from_source
+            || !drag.is_tiled
+            || !leopardwm_platform_win32::is_valid_window(drag.hwnd)
         {
-            self.restore_drag_source(drag);
+            return Ok(false);
         }
+        if self.managed_lifetime_replaced(drag.hwnd) {
+            self.depart_confirmed_replaced_lifetime(drag.hwnd);
+            self.forget_snap_for_window(drag.hwnd);
+            return Err(ReplacedDragSource);
+        }
+        Ok(self.restore_drag_source(drag))
     }
 
-    pub(crate) fn cancel_drag_for_workspace_switch(&mut self) {
+    pub(crate) fn detached_float_preview(&self) -> Option<&DragState> {
+        self.drag_state
+            .as_ref()
+            .filter(|drag| drag.is_tiled && drag.drop_toggled && drag.removed_from_source)
+    }
+
+    pub(crate) fn cancel_drag_for_workspace_switch(&mut self) -> bool {
         if let Some(drag) = self.drag_state.take() {
             leopardwm_platform_win32::disarm_drag_float();
             self.clear_drag_placeholder();
-            self.restore_removed_drag_source(&drag);
+            self.restore_removed_drag_source(&drag).unwrap_or(false)
+        } else {
+            false
         }
+    }
+
+    pub(crate) fn cancel_drag_for_workspace_move(&mut self, hwnd: u64) -> bool {
+        let status = if leopardwm_platform_win32::is_valid_window(hwnd) {
+            self.lifetime_replacement_status(hwnd, self.managed_lifetime_tokens.get(&hwnd).copied())
+        } else {
+            Err(crate::temporary_ignore::IdentityReadError::Gone)
+        };
+        if matches!(
+            status,
+            Err(crate::temporary_ignore::IdentityReadError::Gone)
+        ) || !leopardwm_platform_win32::is_valid_window(hwnd)
+        {
+            self.depart_destroyed_or_hidden_window(
+                hwnd,
+                false,
+                crate::ui_sync::DepartureCause::Event,
+            );
+            return false;
+        }
+        if matches!(status, Ok(true)) {
+            self.drag_state.take();
+            leopardwm_platform_win32::disarm_drag_float();
+            self.clear_drag_placeholder();
+            self.depart_confirmed_replaced_lifetime(hwnd);
+            self.forget_snap_for_window(hwnd);
+            return false;
+        }
+
+        let Some(drag) = self.drag_state.take() else {
+            return false;
+        };
+        leopardwm_platform_win32::disarm_drag_float();
+        self.clear_drag_placeholder();
+        self.restore_drag_source(&drag)
     }
 
     pub(crate) fn update_active_drag(&mut self, hwnd: u64) -> bool {
@@ -200,9 +266,12 @@ impl AppState {
     pub(crate) fn toggle_drag_drop(&mut self, hwnd: u64) {
         let Some(drag) = self
             .drag_state
-            .as_ref()
+            .as_mut()
             .filter(|drag| drag.hwnd == hwnd)
-            .cloned()
+            .map(|drag| {
+                drag.reorder_highlight_active = false;
+                drag.clone()
+            })
         else {
             return;
         };
@@ -304,7 +373,7 @@ impl AppState {
         drag: &DragState,
         mut rect: Rect,
         cursor: Option<(i32, i32)>,
-    ) -> bool {
+    ) -> Result<bool, ReplacedDragSource> {
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
         let target_monitor = cursor
             .and_then(|(x, y)| monitors.iter().find(|monitor| monitor.contains_point(x, y)))
@@ -328,20 +397,20 @@ impl AppState {
             .and_then(|v| v.get(target_idx))
             .is_none()
         {
-            return false;
+            return Ok(false);
         }
         self.clear_drag_placeholder();
-        self.restore_removed_drag_source(drag);
+        self.restore_removed_drag_source(drag)?;
         let viewport = self.layout_viewport(drag.source_monitor);
         let Some(source) = self
             .workspaces
             .get_mut(&drag.source_monitor)
             .and_then(|v| v.get_mut(drag.source_workspace_idx))
         else {
-            return false;
+            return Ok(false);
         };
         if !source.float_window_at(drag.hwnd, rect, viewport) {
-            return false;
+            return Ok(false);
         }
         if (target_monitor, target_idx) != (drag.source_monitor, drag.source_workspace_idx) {
             source.remove_floating(drag.hwnd);
@@ -365,7 +434,7 @@ impl AppState {
         }
         self.sync_foreground_window();
         info!("Window {} floated by drag at {:?}", drag.hwnd, rect);
-        true
+        Ok(true)
     }
 
     pub(crate) fn finalize_floating_tiled_drop(&mut self, drag: &DragState, rect: Rect) -> bool {
@@ -458,7 +527,7 @@ impl AppState {
     }
 
     fn abandon_tiled_drop(&mut self, drag: &DragState) {
-        self.restore_removed_drag_source(drag);
+        let _ = self.restore_removed_drag_source(drag);
         self.snap_back_tiled(drag.source_monitor, drag.source_workspace_idx);
     }
 
@@ -487,12 +556,10 @@ impl AppState {
             return;
         }
 
-        // Re-pin the tab strip to the top of the z-order on every drag
-        // mouse-move. The dragged window is being raised to `HWND_TOP`
-        // by the OS continuously during a drag, which pushes our strip
-        // behind it between repaints. `raise()` is a cheap z-order-only
-        // SetWindowPos — no re-render — so calling it per mouse-move
-        // doesn't add visible overhead.
+        // Re-stack each tab strip directly above its target column on every
+        // drag mouse-move. The OS raises the dragged window between repaints,
+        // which can push a strip behind its target. `raise()` is a cheap
+        // z-order-only check (no re-render) and skips already-settled strips.
         for strip in self.tab_strip_overlays.values() {
             strip.raise();
         }
@@ -500,15 +567,7 @@ impl AppState {
             return;
         };
 
-        // Use actual cursor position for more intuitive hit-testing —
-        // the window center lags behind the cursor for large windows.
-        let (cursor_x, cursor_y) =
-            leopardwm_platform_win32::get_cursor_pos().unwrap_or_else(|| {
-                (
-                    win_info.rect.x + win_info.rect.width / 2,
-                    win_info.rect.y + win_info.rect.height / 2,
-                )
-            });
+        let (cursor_x, cursor_y) = drag_cursor_position(&win_info.rect);
 
         // Determine which monitor the dragged window is on.
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
@@ -531,7 +590,6 @@ impl AppState {
         cursor_x: i32,
         cursor_y: i32,
         target_monitor_id: MonitorId,
-        current_col: usize,
         source_monitor: MonitorId,
         source_ws_idx: usize,
     ) {
@@ -544,8 +602,34 @@ impl AppState {
             .drag_state
             .as_ref()
             .is_some_and(|drag| drag.removed_from_source);
+        let mut preview_rect = None;
+        let mut dragged_snapshot_rect = None;
         if preview_is_body || needs_source_restore {
             let mut snapshot = preview_is_body.then(|| self.snapshot_layout());
+            if preview_is_body {
+                dragged_snapshot_rect = snapshot.as_ref().and_then(|s| s.get(&hwnd).copied());
+                let is_new_column = self
+                    .drag_state
+                    .as_ref()
+                    .and_then(|drag| drag.last_drop_target)
+                    .is_some_and(|target| target.window_slot.is_none());
+                preview_rect = self.find_window_workspace(DRAG_PLACEHOLDER_HWND).and_then(
+                    |(monitor_id, ws_idx)| {
+                        self.monitors.contains_key(&monitor_id).then_some(())?;
+                        let viewport = self.layout_viewport(monitor_id);
+                        let ws = self.workspaces.get(&monitor_id)?.get(ws_idx)?;
+                        match Self::merge_drop_ghost_action(
+                            ws,
+                            viewport,
+                            DRAG_PLACEHOLDER_HWND,
+                            is_new_column,
+                        ) {
+                            Some(DragHintAction::ShowGhost { rect }) => Some(rect),
+                            _ => None,
+                        }
+                    },
+                );
+            }
             let restore = self
                 .drag_state
                 .as_ref()
@@ -615,11 +699,25 @@ impl AppState {
             }
             self.shift_drag_cross_monitor_hint(cursor_x, cursor_y, target_monitor_id);
         } else {
-            let current_col = self
-                .drag_state
-                .as_ref()
-                .map(|d| d.current_column_index)
-                .unwrap_or(current_col);
+            let mut reorder_highlight_start = None;
+            if let Some(snapshot) = restoration_snapshot.as_mut() {
+                reorder_highlight_start = preview_rect.or(dragged_snapshot_rect);
+                if let Some(start_rect) = reorder_highlight_start {
+                    snapshot.insert(hwnd, start_rect);
+                }
+            }
+            let Some(current_col) = self.live_reorder_drag_column() else {
+                if let Some(snapshot) = restoration_snapshot {
+                    self.start_reorder_transition(snapshot, reorder_highlight_start);
+                    if let Err(e) = self.apply_layout() {
+                        warn!("Failed to restore layout before reorder drag: {}", e);
+                    }
+                }
+                return;
+            };
+            if let Some(ref mut drag) = self.drag_state {
+                drag.current_column_index = current_col;
+            }
             self.shift_drag_reorder_hint(
                 cursor_x,
                 source_monitor,
@@ -627,8 +725,31 @@ impl AppState {
                 source_row,
                 current_col,
                 restoration_snapshot,
+                reorder_highlight_start,
             );
         }
+    }
+
+    pub(crate) fn merge_target_row_for_cursor(
+        &self,
+        workspace: &Workspace,
+        viewport: Rect,
+        monitor: MonitorId,
+        workspace_idx: usize,
+        cursor: (i32, i32),
+    ) -> (
+        usize,
+        Option<leopardwm_platform_win32::tab_strip::TabStripHit>,
+    ) {
+        let strip_hit = self
+            .tab_strip_overlays
+            .values()
+            .find_map(|s| s.hit_test_screen(cursor.0, cursor.1))
+            .filter(|hit| hit.monitor == monitor && hit.workspace_idx == workspace_idx);
+        let row = strip_hit
+            .map(|hit| hit.row_idx)
+            .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor.1));
+        (row, strip_hit)
     }
 
     pub(crate) fn update_drag_hint_at(
@@ -640,22 +761,22 @@ impl AppState {
         shift_held: bool,
     ) {
         // Read drag state fields.
-        let (current_col, source_monitor, source_ws_idx) = match self.drag_state {
-            Some(ref d) => (
-                d.current_column_index,
-                d.source_monitor,
-                d.source_workspace_idx,
-            ),
+        let (source_monitor, source_ws_idx) = match self.drag_state {
+            Some(ref mut d) => {
+                d.reorder_highlight_active = false;
+                (d.source_monitor, d.source_workspace_idx)
+            }
             None => return,
         };
 
-        if self.config.behavior.plain_drag_action.reorders(shift_held) {
+        let reorders = self.config.behavior.plain_drag_action.reorders(shift_held);
+        self.drag_state.as_mut().unwrap().preview_reorders = Some(reorders);
+        if reorders {
             self.update_shift_drag_hint_at(
                 hwnd,
                 cursor_x,
                 cursor_y,
                 target_monitor_id,
-                current_col,
                 source_monitor,
                 source_ws_idx,
             );
@@ -686,14 +807,13 @@ impl AppState {
             // `compute_target_column_index`. Tab-index within the strip is
             // intentionally ignored — see the slot computation below for
             // the "always append" rationale.
-            let strip_hit = self
-                .tab_strip_overlays
-                .values()
-                .find_map(|s| s.hit_test_screen(cursor_x, cursor_y))
-                .filter(|hit| hit.monitor == target_monitor_id && hit.workspace_idx == ws_idx);
-            let target_row = strip_hit
-                .map(|hit| hit.row_idx)
-                .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor_y));
+            let (target_row, strip_hit) = self.merge_target_row_for_cursor(
+                workspace,
+                viewport,
+                target_monitor_id,
+                ws_idx,
+                (cursor_x, cursor_y),
+            );
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, target_row);
             let (live_target_col, is_new_column) = match strip_hit {
@@ -998,7 +1118,20 @@ impl AppState {
         });
     }
 
+    fn start_reorder_transition(
+        &mut self,
+        snapshot: std::collections::HashMap<u64, Rect>,
+        highlight_start: Option<Rect>,
+    ) {
+        if self.start_layout_transition_without_ghosts(snapshot) {
+            if let Some(ref mut transition) = self.layout_transition {
+                transition.reorder_highlight_start = highlight_start;
+            }
+        }
+    }
+
     /// Live-reorder the dragged column on the source monitor and show its ghost.
+    #[allow(clippy::too_many_arguments)]
     fn shift_drag_reorder_hint(
         &mut self,
         cursor_x: i32,
@@ -1007,12 +1140,13 @@ impl AppState {
         source_row: usize,
         current_col: usize,
         restoration_snapshot: Option<std::collections::HashMap<u64, Rect>>,
+        reorder_highlight_start: Option<Rect>,
     ) {
         if !self.monitors.contains_key(&source_monitor) {
             return;
         }
         let viewport = self.layout_viewport(source_monitor);
-        let (target_idx, current_rect) = {
+        let target_idx = {
             let Some(workspace) = self
                 .workspaces
                 .get(&source_monitor)
@@ -1022,21 +1156,26 @@ impl AppState {
             };
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, source_row);
-            (
-                compute_target_column_index(&column_bounds, cursor_x),
-                compute_column_rect(workspace, viewport, source_row, current_col),
-            )
+            compute_target_column_index(&column_bounds, cursor_x)
         };
         let Some(target_idx) = target_idx else {
             // Cursor is in the gap between columns — keep current position.
             // Still show the ghost at the current column.
             if let Some(snapshot) = restoration_snapshot {
-                self.start_layout_transition(snapshot);
+                self.start_reorder_transition(snapshot, reorder_highlight_start);
                 if let Err(e) = self.apply_layout() {
                     warn!("Failed to restore layout before reorder drag: {}", e);
                 }
             }
-            if let Some(rect) = current_rect {
+            if let Some(rect) = self.compute_live_reorder_column_rect(
+                source_monitor,
+                source_ws_idx,
+                source_row,
+                current_col,
+            ) {
+                if let Some(ref mut drag) = self.drag_state {
+                    drag.reorder_highlight_active = true;
+                }
                 self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
             }
             return;
@@ -1058,31 +1197,101 @@ impl AppState {
             if let Some(ref mut drag) = self.drag_state {
                 drag.current_column_index = target_idx;
             }
-            self.start_layout_transition(snapshot);
+            self.start_reorder_transition(snapshot, reorder_highlight_start);
             if let Err(e) = self.apply_layout() {
                 warn!("Failed to apply layout during live drag reorder: {}", e);
             }
         } else if let Some(snapshot) = restoration_snapshot {
-            self.start_layout_transition(snapshot);
+            self.start_reorder_transition(snapshot, reorder_highlight_start);
             if let Err(e) = self.apply_layout() {
                 warn!("Failed to restore layout before reorder drag: {}", e);
             }
         }
 
         // Show ghost at the dragged column's new position.
-        let workspace = match self
-            .workspaces
-            .get(&source_monitor)
-            .and_then(|v| v.get(source_ws_idx))
-        {
-            Some(ws) => ws,
-            None => return,
-        };
         let new_col_idx = match self.drag_state {
             Some(ref d) => d.current_column_index,
             None => return,
         };
-        if let Some(rect) = compute_column_rect(workspace, viewport, source_row, new_col_idx) {
+        if let Some(rect) = self.compute_live_reorder_column_rect(
+            source_monitor,
+            source_ws_idx,
+            source_row,
+            new_col_idx,
+        ) {
+            if let Some(ref mut drag) = self.drag_state {
+                drag.reorder_highlight_active = true;
+            }
+            self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
+        }
+    }
+
+    fn compute_live_reorder_column_rect(
+        &self,
+        monitor_id: MonitorId,
+        workspace_idx: usize,
+        row_index: usize,
+        column_index: usize,
+    ) -> Option<Rect> {
+        if !self.monitors.contains_key(&monitor_id)
+            || workspace_idx != self.active_workspace_idx(monitor_id)
+        {
+            return None;
+        }
+        let viewport = self.layout_viewport(monitor_id);
+        let workspace = self.workspaces.get(&monitor_id)?.get(workspace_idx)?;
+        let mut placements = workspace.compute_placements_animated(viewport);
+        if let Some(ref transition) = self.layout_transition {
+            if let Some(start) = transition.reorder_highlight_start {
+                let target = column_rect_from_placements(&placements, row_index, column_index)?;
+                return Some(crate::transitions::interpolate_rect(
+                    start,
+                    target,
+                    transition.eased_progress(),
+                ));
+            }
+            Self::interpolate_existing_placements(transition, &mut placements);
+        }
+        column_rect_from_placements(&placements, row_index, column_index)
+    }
+
+    fn live_reorder_drag_column(&self) -> Option<usize> {
+        let drag = self.drag_state.as_ref()?;
+        let ws = self
+            .workspaces
+            .get(&drag.source_monitor)?
+            .get(drag.source_workspace_idx)?;
+        let (row, col, _) = ws.find_window_location_rc(drag.hwnd)?;
+        (row == drag.source_row).then_some(col)
+    }
+
+    pub(crate) fn refresh_live_reorder_drag_hint(&mut self) {
+        if self.paused {
+            return;
+        }
+        let Some((source_monitor, source_workspace_idx, source_row)) =
+            self.drag_state.as_ref().and_then(|drag| {
+                (drag.is_tiled && !drag.drop_toggled && drag.reorder_highlight_active).then_some((
+                    drag.source_monitor,
+                    drag.source_workspace_idx,
+                    drag.source_row,
+                ))
+            })
+        else {
+            return;
+        };
+        let Some(column_index) = self.live_reorder_drag_column() else {
+            return;
+        };
+        if let Some(ref mut drag) = self.drag_state {
+            drag.current_column_index = column_index;
+        }
+        if let Some(rect) = self.compute_live_reorder_column_rect(
+            source_monitor,
+            source_workspace_idx,
+            source_row,
+            column_index,
+        ) {
             self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
         }
     }
@@ -1250,6 +1459,66 @@ impl AppState {
         Some(target_is_tabbed_final)
     }
 
+    fn merge_drop_ghost_action(
+        workspace: &Workspace,
+        viewport: Rect,
+        ghost_id: u64,
+        is_new_column: bool,
+    ) -> Option<DragHintAction> {
+        let (ghost_row, ghost_col, _) = workspace.find_window_location_rc(ghost_id)?;
+        if let Some(ghost_col_rect) = compute_column_rect(workspace, viewport, ghost_row, ghost_col)
+        {
+            let ghost_col_is_tabbed = workspace
+                .rows()
+                .get(ghost_row)
+                .and_then(|r| r.column(ghost_col))
+                .is_some_and(|c| c.is_tabbed());
+            let ghost = if ghost_col_is_tabbed {
+                // Tabbed targets drop-as-tab (Chrome semantics —
+                // always append rightmost), so the ghost should
+                // communicate "this whole column is the target,"
+                // not "this specific Y-slot." A slot-sized ghost
+                // reads as vertical-stack semantics and misleads
+                // the user about where the window will actually
+                // land.
+                ghost_col_rect
+            } else {
+                let Some(placement) = workspace
+                    .compute_placements_animated(viewport)
+                    .into_iter()
+                    .find(|p| p.window_id == ghost_id && p.visibility == Visibility::Visible)
+                else {
+                    return Some(DragHintAction::Hide);
+                };
+                placement.rect
+            };
+            Some(DragHintAction::ShowGhost { rect: ghost })
+        } else if is_new_column {
+            let row_rect = workspace
+                .row_rects(viewport)
+                .get(ghost_row)
+                .copied()
+                .unwrap_or(viewport);
+            let width = row_rect.width.clamp(0, 4);
+            if width > 0 && row_rect.height > 0 {
+                let bounds = column_bounds_from_placements_for_row(workspace, viewport, ghost_row);
+                let hint_x = if bounds.is_empty() {
+                    row_rect.x + workspace.gap()
+                } else {
+                    compute_insertion_hint_x(&bounds, ghost_col, workspace.gap())
+                };
+                let x = (hint_x - width / 2).clamp(row_rect.x, row_rect.x + row_rect.width - width);
+                Some(DragHintAction::ShowGhost {
+                    rect: Rect::new(x, row_rect.y, width, row_rect.height),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
     /// Show the drop ghost at the dragged window's (or placeholder's) slot in the target column.
     fn show_merge_drop_ghost(
         &mut self,
@@ -1260,13 +1529,12 @@ impl AppState {
         viewport: Rect,
     ) {
         let ws_idx = self.active_workspace_idx(target_monitor_id);
-        let workspace = match self
+        let Some(workspace) = self
             .workspaces
             .get(&target_monitor_id)
             .and_then(|v| v.get(ws_idx))
-        {
-            Some(ws) => ws,
-            None => return,
+        else {
+            return;
         };
 
         // For cross-column, ghost at the placeholder position; for same-column, at the window.
@@ -1275,58 +1543,10 @@ impl AppState {
         } else {
             DRAG_PLACEHOLDER_HWND
         };
-        if let Some((ghost_row, ghost_col, _)) = workspace.find_window_location_rc(ghost_id) {
-            if let Some(ghost_col_rect) =
-                compute_column_rect(workspace, viewport, ghost_row, ghost_col)
-            {
-                let ghost_col_is_tabbed = workspace
-                    .rows()
-                    .get(ghost_row)
-                    .and_then(|r| r.column(ghost_col))
-                    .is_some_and(|c| c.is_tabbed());
-                let ghost = if ghost_col_is_tabbed {
-                    // Tabbed targets drop-as-tab (Chrome semantics —
-                    // always append rightmost), so the ghost should
-                    // communicate "this whole column is the target,"
-                    // not "this specific Y-slot." A slot-sized ghost
-                    // reads as vertical-stack semantics and misleads
-                    // the user about where the window will actually
-                    // land.
-                    ghost_col_rect
-                } else {
-                    let Some(placement) = workspace
-                        .compute_placements_animated(viewport)
-                        .into_iter()
-                        .find(|p| p.window_id == ghost_id && p.visibility == Visibility::Visible)
-                    else {
-                        self.pending_drag_hint = Some(DragHintAction::Hide);
-                        return;
-                    };
-                    placement.rect
-                };
-                self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect: ghost });
-            } else if is_new_column {
-                let row_rect = workspace
-                    .row_rects(viewport)
-                    .get(ghost_row)
-                    .copied()
-                    .unwrap_or(viewport);
-                let width = row_rect.width.clamp(0, 4);
-                if width > 0 && row_rect.height > 0 {
-                    let bounds =
-                        column_bounds_from_placements_for_row(workspace, viewport, ghost_row);
-                    let hint_x = if bounds.is_empty() {
-                        row_rect.x + workspace.gap()
-                    } else {
-                        compute_insertion_hint_x(&bounds, ghost_col, workspace.gap())
-                    };
-                    let x =
-                        (hint_x - width / 2).clamp(row_rect.x, row_rect.x + row_rect.width - width);
-                    self.pending_drag_hint = Some(DragHintAction::ShowGhost {
-                        rect: Rect::new(x, row_rect.y, width, row_rect.height),
-                    });
-                }
-            }
+        if let Some(action) =
+            Self::merge_drop_ghost_action(workspace, viewport, ghost_id, is_new_column)
+        {
+            self.pending_drag_hint = Some(action);
         }
     }
 
@@ -1338,6 +1558,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: MonitorId,
         win_rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         let source_monitor = drag.source_monitor;
 
@@ -1411,13 +1632,7 @@ impl AppState {
                 self.abandon_tiled_drop(drag);
                 return;
             };
-            let (cursor_x, cursor_y) =
-                leopardwm_platform_win32::get_cursor_pos().unwrap_or_else(|| {
-                    (
-                        win_rect.x + win_rect.width / 2,
-                        win_rect.y + win_rect.height / 2,
-                    )
-                });
+            let (cursor_x, cursor_y) = cursor.unwrap_or_else(|| drag_cursor_position(win_rect));
             let target_row = target_row_for_cursor(workspace, target_viewport, cursor_y);
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, target_viewport, target_row);
@@ -1677,6 +1892,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: MonitorId,
         win_rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         use crate::state::DRAG_PLACEHOLDER_HWND;
         let source_monitor = drag.source_monitor;
@@ -1858,7 +2074,7 @@ impl AppState {
         } else {
             // No placeholder found — fall back to full merge (cross-monitor or edge case).
             self.clear_drag_placeholder();
-            self.execute_window_merge(hwnd, drag, target_monitor, win_rect);
+            self.execute_window_merge(hwnd, drag, target_monitor, win_rect, cursor);
         }
     }
 
@@ -2316,20 +2532,17 @@ fn compute_target_column_index(bounds: &[ColumnBound], screen_x: i32) -> Option<
         .map(|b| b.column_index)
 }
 
-/// Compute the bounding rect of a column from its placements.
-fn compute_column_rect(
-    workspace: &leopardwm_core_layout::Workspace,
-    viewport: Rect,
+fn column_rect_from_placements(
+    placements: &[leopardwm_core_layout::WindowPlacement],
     row_index: usize,
     column_index: usize,
 ) -> Option<Rect> {
-    let placements = workspace.compute_placements_animated(viewport);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_right = i32::MIN;
     let mut max_bottom = i32::MIN;
     let mut found = false;
-    for p in &placements {
+    for p in placements {
         if p.row_index == row_index
             && p.column_index == column_index
             && p.visibility == Visibility::Visible
@@ -2351,6 +2564,17 @@ fn compute_column_rect(
     } else {
         None
     }
+}
+
+/// Compute the bounding rect of a column from its placements.
+fn compute_column_rect(
+    workspace: &leopardwm_core_layout::Workspace,
+    viewport: Rect,
+    row_index: usize,
+    column_index: usize,
+) -> Option<Rect> {
+    let placements = workspace.compute_placements_animated(viewport);
+    column_rect_from_placements(&placements, row_index, column_index)
 }
 
 pub(crate) fn is_safe_drag_band(target_rect: &Rect, cursor_y: i32) -> bool {

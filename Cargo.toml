@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.7"
 edition = "2021"
 license = "GPL-3.0"
 repository = "https://github.com/jcardama/LeopardWM"
@@ -75,7 +75,7 @@ toml = "1.1"
 directories = "6"
 
 # WebView
-wry = "0.57"
+wry = "0.58"
 raw-window-handle = { version = "0.6", features = ["std"] }
 
 [profile.release]

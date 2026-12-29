@@ -509,6 +509,8 @@ pub enum IpcCommand {
     FocusMonitorUp,
     /// Focus the monitor below.
     FocusMonitorDown,
+    /// Focus the next monitor in position order, wrapping around. An additive v4 extension.
+    FocusMonitorNext,
     /// Move the focused window to the monitor on the left.
     MoveWindowToMonitorLeft,
     /// Move the focused window to the monitor on the right.
@@ -762,6 +764,19 @@ pub enum NativeSwipeStatus {
     Unknown,
 }
 
+/// Applied motion policy inputs and resulting reduced-motion state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotionStatus {
+    /// Windows animation effects setting as last applied by the daemon.
+    pub windows_animations_enabled: bool,
+    /// Whether the system is on battery power or power saver mode.
+    pub on_battery_or_saver: bool,
+    /// Configured `animation.reduce_motion_on_battery` preference.
+    pub reduce_motion_on_battery: bool,
+    /// Resulting effective reduced-motion flag.
+    pub reduced: bool,
+}
+
 /// Admission-time snapshot of a privilege-blocked window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElevationBlockedWindow {
@@ -997,6 +1012,9 @@ pub enum IpcResponse {
         /// Process-lifetime window operation counts. Older daemons omit this field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window_ops: Option<WindowOpsReport>,
+        /// Applied motion policy inputs and result. Older daemons omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motion: Option<MotionStatus>,
     },
     /// Forward-compatibility fallback for newer daemon responses unknown to this client.
     #[serde(other)]
@@ -1187,6 +1205,7 @@ mod tests {
             IpcCommand::MoveWindowToRowDown,
             IpcCommand::FocusMonitorLeft,
             IpcCommand::FocusMonitorRight,
+            IpcCommand::FocusMonitorNext,
             IpcCommand::MoveWindowToMonitorLeft,
             IpcCommand::MoveWindowToMonitorRight,
             IpcCommand::Resize { delta: 100 },
@@ -1368,6 +1387,7 @@ mod tests {
                     }],
                     ..Default::default()
                 }),
+                motion: None,
             },
         ];
 

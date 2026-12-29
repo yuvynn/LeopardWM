@@ -29,7 +29,7 @@ an empty binding list. A valid non-catalog command uses a generated label and
 the `Other` group so custom bindings never disappear from the query.
 
 `focus_next`, `focus_prev`, `scroll_left`, `scroll_right`, `nudge_left`,
-`nudge_right`, `align_column_left`, `align_column_right`, `float`, `tile`, `focus_floating`, `focus_tiling`, and
+`nudge_right`, `align_column_left`, `align_column_right`, `float`, `tile`, `focus_floating`, `focus_tiling`, `focus_monitor_next`, and
 `switch_focus_floating_tiling` are catalog
 actions with no default keyboard binding. They appear in Settings hotkey and gesture
 menus and in the hotkeys query even when unbound; Shortcut Guide exports them
@@ -65,7 +65,7 @@ The hotkey catalog includes four row actions:
 ## Shared resolution and collision precedence
 
 `daemon::hotkey_resolution::resolve_hotkeys` is a pure resolver used by both
-`setup_hotkeys` (startup/reload) and `handle_query_hotkeys`. It consumes the
+`resolve_hotkey_binds` (startup/reload) and `handle_query_hotkeys`. It consumes the
 already-loaded configuration, after normal config migration/default merging and
 disabled-action handling; the CLI does not reread config files.
 
@@ -129,6 +129,11 @@ number.
 PowerToys does not expose fields for LeopardWM's F13-F24-as-modifier extension.
 Those chords are skipped with a warning until compatibility is verified.
 F13-F24 remain valid when used as the terminal trigger key.
+
+PowerToys also cannot represent side-specific modifiers (`LCtrl`, `RCtrl`,
+`RAlt`, `LShift`, `RShift`, `LWin`, `RWin`, or `Alt+RAlt`/`LAlt+RAlt`). Those
+chords are skipped with a warning rather than emitted as misleading generic
+shortcuts. `LAlt` normalizes to `Alt` and remains exportable.
 
 YAML is rendered deterministically using double-quoted, JSON-escaped scalar
 values. This avoids a new serialization dependency while remaining valid YAML.
