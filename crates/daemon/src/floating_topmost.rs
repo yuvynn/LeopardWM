@@ -84,10 +84,7 @@ impl AfterEvent {
     /// Every event except an animation frame can change the desired set.
     pub(crate) fn before(event: &DaemonEvent, animation_active: bool) -> Self {
         Self {
-            reconciles: !matches!(
-                event,
-                DaemonEvent::AnimationFrameApplied(_) | DaemonEvent::AnimationPaceReady { .. }
-            ),
+            reconciles: !matches!(event, DaemonEvent::AnimationFrameApplied(_)),
             animation_was_active: animation_active,
         }
     }
@@ -985,7 +982,7 @@ mod tests {
                 assert!(AfterEvent::before(event, was_active).reconciles(active));
             }
         }
-        for event in [frame(), DaemonEvent::AnimationPaceReady { generation: 1 }] {
+        for event in [frame()] {
             for (was_active, active, expected) in [
                 (false, false, false),
                 (true, true, false),

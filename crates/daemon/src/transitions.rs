@@ -33,40 +33,23 @@ impl AppState {
                 .any(|ws_vec| ws_vec.iter().any(|w| w.is_animating()))
     }
 
-    /// True when the only pending animation work is one or more fresh
-    /// (`elapsed_ms == 0`) scroll animations on active workspaces with no
-    /// layout transition or active ghost/crossfade. Waiting one compositor
-    /// `DwmFlush` before ticking measures real elapsed time across any refresh
-    /// rate without emitting a resting `t = 0.0` frame.
-    pub(crate) fn should_pace_first_scroll_frame(&self) -> bool {
-        if self.paused
-            || self
-                .apply_worker_cancelled
-                .load(std::sync::atomic::Ordering::SeqCst)
-            || self.layout_transition.is_some()
-            || self.active_crossfade.is_some()
-            || !self.ghost_handles.is_empty()
-        {
-            return false;
+    /// Advance fresh (`elapsed_ms == 0`) scroll animations by one compositor frame
+    /// interval so Frame 1 starts moving immediately instead of pausing at `t = 0.0`.
+    pub(crate) fn tick_fresh_scroll_animations(&mut self, delta_ms: u64) {
+        if delta_ms == 0 || self.paused {
+            return;
         }
-        let mut saw_animating = false;
-        for (monitor_id, ws_vec) in &self.workspaces {
-            let active_idx = self.active_workspace_idx(*monitor_id);
-            let monitor_present = self.monitors.contains_key(monitor_id);
-            for (ws_idx, ws) in ws_vec.iter().enumerate() {
-                if !ws.is_animating() {
-                    continue;
+        let mut scroll_anims_settled = false;
+        for ws_vec in self.workspaces.values_mut() {
+            for workspace in ws_vec.iter_mut() {
+                if workspace.tick_fresh_scroll_animations(delta_ms) {
+                    scroll_anims_settled = true;
                 }
-                if !monitor_present
-                    || ws_idx != active_idx
-                    || !ws.has_only_fresh_scroll_animations()
-                {
-                    return false;
-                }
-                saw_animating = true;
             }
         }
-        saw_animating
+        if scroll_anims_settled {
+            self.sync_taskbar_buttons();
+        }
     }
 
     pub(crate) fn tick_animations(&mut self, delta_ms: u64) -> bool {
@@ -235,6 +218,7 @@ impl AppState {
         // Carry the deferred focus border onto the replacement: aborting would
         // paint it on the rect this transition is about to leave.
         let defer_focus_border = self.clear_layout_transition();
+        self.animation_requires_compositor_nudge = true;
         self.layout_transition = Some(LayoutTransition {
             start_rects,
             exit_rects,

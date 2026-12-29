@@ -2590,6 +2590,81 @@ mod tests {
     }
 
     #[test]
+    fn test_easing_spring() {
+        let spring = Easing::Spring;
+
+        assert!((spring.apply(0.0) - 0.0).abs() < 1e-12);
+        assert!((spring.apply(1.0) - 1.0).abs() < 1e-12);
+        assert!((spring.derivative(0.0) - 0.0).abs() < 1e-12);
+        // Critically damped spring accelerates smoothly and passes 0.5 early.
+        let mut prev = 0.0;
+        for step in 1..=20 {
+            let t = step as f64 / 20.0;
+            let val = spring.apply(t);
+            assert!(val > prev, "spring must be strictly increasing at t={t}");
+            prev = val;
+        }
+        assert!(spring.apply(0.5) > 0.9);
+    }
+
+    #[test]
+    fn test_scroll_animation_spring_retarget_preserves_velocity() {
+        let mut anim = ScrollAnimation::new(0.0, 500.0, 350, Easing::Spring);
+        anim.tick(70);
+        let pos = anim.current_offset();
+        let vel = anim.current_velocity_per_sec();
+        assert!(vel > 0.0);
+
+        let retargeted = ScrollAnimation::with_velocity(pos, 1000.0, 350, Easing::Spring, vel);
+        assert!((retargeted.current_offset() - pos).abs() < 1e-9);
+        assert!((retargeted.current_velocity_per_sec() - vel).abs() < 1e-6);
+
+        let mut finished = retargeted;
+        finished.tick(350);
+        assert!(finished.is_complete());
+        assert!((finished.current_offset() - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_scroll_animation_spring_retarget_does_not_overshoot_or_expose_void() {
+        // High same-direction momentum retargeting a short remaining distance must
+        // stay monotonic without crossing below target (e.g. < 0 on left edge).
+        let mut anim = ScrollAnimation::with_velocity(120.0, 0.0, 280, Easing::Spring, -9000.0);
+        for _ in 0..18 {
+            assert!(
+                anim.current_offset() >= -1e-9,
+                "spring retarget overshot below 0: {}",
+                anim.current_offset()
+            );
+            anim.tick(16);
+        }
+        assert!((anim.current_offset() - 0.0).abs() < 1e-9);
+
+        // Even with a reverse-momentum retarget on an un-overshootable edge,
+        // compute_placements_animated keeps the strip inside [0, max_scroll].
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_center_past_edges(false);
+        ws.insert_window(1, Some(800)).unwrap();
+        ws.insert_window(2, Some(800)).unwrap();
+        let viewport = Rect::new(172, 0, 1000, 800);
+        ws.start_scroll_animation(100.0, viewport.width, Some(280), Some(Easing::Spring));
+        ws.tick_animation(32);
+        // Reverse target back to 0 while velocity points right (+): should still
+        // clamp visible placements within >= row_rect.x (172).
+        ws.animate_scroll_to(0.0, Some(280), Some(Easing::Spring));
+        for _ in 0..10 {
+            let placements = ws.compute_placements_animated(viewport);
+            let left_col = placements.iter().find(|p| p.window_id == 1).unwrap();
+            assert!(
+                left_col.rect.x <= 172,
+                "left edge must not detach past viewport left into empty wallpaper: x={}",
+                left_col.rect.x
+            );
+            ws.tick_animation(16);
+        }
+    }
+
+    #[test]
     fn test_easing_clamps_input() {
         assert!((Easing::Linear.apply(-0.5) - 0.0).abs() < f64::EPSILON);
         assert!((Easing::Linear.apply(1.5) - 1.0).abs() < f64::EPSILON);
@@ -7253,7 +7328,7 @@ mod tests {
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.rows()[0].columns()[1].width(), 500);
 
-        // If both rows had a maximized column when shrinking, the second one restores its original width immediately.
+        // If both rows had a maximized column when shrinking, both keep their maximized state independently.
         ws.set_row_layout(&[0.5, 0.5]);
         ws.move_window_to_row(2, 1).unwrap();
         ws.focus_row(0);
@@ -7262,14 +7337,17 @@ mod tests {
         assert!(ws.toggle_maximize_column(1920));
         ws.set_row_layout(&[1.0]);
         assert_eq!(ws.rows()[0].columns()[0].width(), 1920);
-        assert_eq!(ws.rows()[0].columns()[1].width(), 500);
+        assert_eq!(ws.rows()[0].columns()[1].width(), 1920);
         ws.set_focus(0, 0).unwrap();
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.rows()[0].columns()[0].width(), 400);
+        ws.set_focus(1, 0).unwrap();
+        assert!(!ws.toggle_maximize_column(1920));
+        assert_eq!(ws.rows()[0].columns()[1].width(), 500);
     }
 
     #[test]
-    fn restoring_maximized_column_requires_sentinel_and_no_other_maximization() {
+    fn restoring_maximized_column_requires_sentinel_and_supports_multiple_maximized() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(450)).unwrap();
         assert!(ws.toggle_maximize_column(1920));
@@ -7282,14 +7360,15 @@ mod tests {
         ws.insert_window(2, Some(500)).unwrap();
         assert!(ws.toggle_maximize_column(1920));
         ws.insert_window(1, Some(450)).unwrap();
-        assert!(!ws
+        assert!(ws
             .row_mut(0)
             .unwrap()
-            .restore_maximized_column(saved.clone(), 1920));
+            .restore_maximized_column(saved, 1920));
+        assert_eq!(ws.column(0).unwrap().width(), 1920);
+        assert_eq!(ws.column(1).unwrap().width(), 1920);
         ws.set_focus(0, 0).unwrap();
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.column(0).unwrap().width(), 500);
-        assert!(ws.row_mut(0).unwrap().restore_maximized_column(saved, 1920));
         assert_eq!(ws.column(1).unwrap().width(), 1920);
         ws.set_focus(1, 0).unwrap();
         assert!(!ws.toggle_maximize_column(1920));
@@ -7396,7 +7475,7 @@ mod tests {
     }
 
     #[test]
-    fn maximize_toggle_moves_to_focused_column_and_restores_cache() {
+    fn maximize_toggle_keeps_other_maximized_columns_and_restores_cache() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
         ws.insert_window(2, Some(500)).unwrap();
@@ -7410,19 +7489,28 @@ mod tests {
         ws.set_focus(1, 0).unwrap();
 
         assert!(ws.toggle_maximize_column(1200));
+        // Column 0 stays maximized independently when column 1 is maximized.
+        assert_eq!(ws.columns()[0].width(), 1200);
+        assert_eq!(ws.columns()[1].width(), 1200);
+        assert_eq!(ws.columns()[2].width(), 720);
+
+        // Unmaximizing column 1 restores only column 1.
+        assert!(!ws.toggle_maximize_column(1200));
+        assert_eq!(ws.columns()[1].width(), original_b);
+        assert_eq!(ws.columns()[0].width(), 1200);
+
+        // Unmaximizing column 0 restores its original width and cache.
+        ws.set_focus(0, 0).unwrap();
+        assert!(!ws.toggle_maximize_column(1200));
         assert_eq!(ws.columns()[0].width(), original_a);
         let restored_cache = ws.columns()[0].width_fraction_cache.as_ref().unwrap();
         assert_eq!(restored_cache.fraction, cache.fraction);
         assert_eq!(restored_cache.width, cache.width);
         assert_eq!(restored_cache.base, cache.base);
         assert_eq!(restored_cache.gap, cache.gap);
-        assert_eq!(ws.columns()[1].width(), 1200);
-        assert_eq!(ws.columns()[2].width(), 720);
-        assert!(!ws.toggle_maximize_column(1200));
-        assert_eq!(ws.columns()[1].width(), original_b);
     }
 
-    fn sizing_with_other_maximized_column<R>(
+    fn sizing_preserves_other_maximized_column<R>(
         command: impl FnOnce(&mut Workspace) -> R,
         target_width: i32,
     ) {
@@ -7433,43 +7521,40 @@ mod tests {
         ws.set_focus(0, 0).unwrap();
         assert!(ws.toggle_maximize_column(1200));
         ws.rescale_column_widths(0, 0, 0, 1200, 1000);
-        let saved = ws.rows[0].maximized_column.as_ref().unwrap().clone();
-        let cache = saved.width_fraction_cache.unwrap();
+        let saved = ws.rows[0].maximized_column_state(0).unwrap();
         ws.set_focus(1, 0).unwrap();
 
         command(&mut ws);
 
-        assert_eq!(ws.columns()[0].width(), saved.original_width);
-        let restored = ws.columns()[0].width_fraction_cache.as_ref().unwrap();
-        assert_eq!(restored.fraction, cache.fraction);
-        assert_eq!(restored.width, cache.width);
-        assert_eq!(restored.base, cache.base);
-        assert_eq!(restored.gap, cache.gap);
+        assert_eq!(ws.columns()[0].width(), 1000);
         assert_eq!(ws.columns()[1].width(), target_width);
-        assert!(ws.rows[0].maximized_column.is_none());
+        assert!(ws.rows[0].maximized_column_state(0).is_some());
+        ws.set_focus(0, 0).unwrap();
+        assert!(!ws.toggle_maximize_column(1000));
+        assert_eq!(ws.columns()[0].width(), saved.original_width);
     }
 
     #[test]
-    fn resize_restores_other_maximized_column() {
-        sizing_with_other_maximized_column(|ws| ws.resize_focused_column(100), 600);
+    fn resize_preserves_other_maximized_column() {
+        sizing_preserves_other_maximized_column(|ws| ws.resize_focused_column(100), 600);
     }
 
     #[test]
-    fn fraction_restores_other_maximized_column() {
-        sizing_with_other_maximized_column(
+    fn fraction_preserves_other_maximized_column() {
+        sizing_preserves_other_maximized_column(
             |ws| ws.set_focused_column_width_fraction(0.75, 1000),
             750,
         );
     }
 
     #[test]
-    fn cycle_restores_other_maximized_column() {
-        sizing_with_other_maximized_column(|ws| ws.cycle_width(&[0.25, 0.75, 1.0], 1000), 750);
+    fn cycle_preserves_other_maximized_column() {
+        sizing_preserves_other_maximized_column(|ws| ws.cycle_width(&[0.25, 0.75, 1.0], 1000), 750);
     }
 
     #[test]
-    fn set_width_restores_other_maximized_column() {
-        sizing_with_other_maximized_column(
+    fn set_width_preserves_other_maximized_column() {
+        sizing_preserves_other_maximized_column(
             |ws| {
                 ws.set_focus(0, 0).unwrap();
                 ws.set_column_width(1, 650).unwrap();
@@ -7479,10 +7564,10 @@ mod tests {
     }
 
     #[test]
-    fn sizing_early_returns_restore_other_maximized_column() {
-        sizing_with_other_maximized_column(|ws| ws.cycle_width(&[], 1000), 500);
-        sizing_with_other_maximized_column(|ws| ws.cycle_width(&[0.5], 0), 500);
-        sizing_with_other_maximized_column(
+    fn sizing_early_returns_preserve_other_maximized_column() {
+        sizing_preserves_other_maximized_column(|ws| ws.cycle_width(&[], 1000), 500);
+        sizing_preserves_other_maximized_column(|ws| ws.cycle_width(&[0.5], 0), 500);
+        sizing_preserves_other_maximized_column(
             |ws| assert!(ws.set_column_width(10, 650).is_err()),
             500,
         );
@@ -7501,38 +7586,37 @@ mod tests {
     }
 
     #[test]
-    fn maximize_focused_column_moves_and_refreshes_maximization() {
+    fn maximize_focused_column_preserves_other_maximized_and_refreshes() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
         ws.insert_window(2, Some(500)).unwrap();
         ws.set_focus(0, 0).unwrap();
-        assert!(ws.toggle_maximize_column(1000));
+        ws.maximize_focused_column(1000);
         ws.set_focus(1, 0).unwrap();
 
         ws.maximize_focused_column(1000);
-        assert_eq!(ws.columns()[0].width(), 400);
+        assert_eq!(ws.columns()[0].width(), 1000);
         assert_eq!(ws.columns()[1].width(), 1000);
         ws.maximize_focused_column(1200);
         assert_eq!(ws.columns()[1].width(), 1200);
         assert!(!ws.toggle_maximize_column(1200));
         assert_eq!(ws.columns()[1].width(), 500);
+        // Column 0 remains maximized and still restores to its original 400.
+        assert_eq!(ws.columns()[0].width(), 1000);
+        ws.set_focus(0, 0).unwrap();
+        assert!(!ws.toggle_maximize_column(1000));
+        assert_eq!(ws.columns()[0].width(), 400);
     }
 
     #[test]
-    fn maximize_toggle_recovers_from_missing_sentinel() {
+    fn maximize_focused_column_on_already_maximized_keeps_original_width() {
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
-        assert!(ws.toggle_maximize_column(1000));
-        ws.rows[0]
-            .maximized_column
-            .as_mut()
-            .unwrap()
-            .sentinel_window = 2;
-
-        assert!(ws.toggle_maximize_column(1000));
-        assert_eq!(ws.columns()[0].width(), 1000);
-        assert!(!ws.toggle_maximize_column(1000));
-        assert_eq!(ws.columns()[0].width(), 1000);
+        ws.maximize_focused_column(1000);
+        ws.maximize_focused_column(1200);
+        assert_eq!(ws.columns()[0].width(), 1200);
+        assert!(!ws.toggle_maximize_column(1200));
+        assert_eq!(ws.columns()[0].width(), 400);
     }
 
     #[test]
@@ -7865,7 +7949,7 @@ mod tests {
         assert!(!ws.toggle_maximize_column(1920));
         assert_eq!(ws.columns()[0].width(), 500);
 
-        // 2. move_window_left emptying a maximized column clears maximized_column
+        // 2. move_window_left emptying a maximized column drops its maximized state
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
         ws.insert_window(2, Some(600)).unwrap();
@@ -7873,9 +7957,9 @@ mod tests {
         assert!(ws.toggle_maximize_column(1920));
         ws.move_window_left();
         assert_eq!(ws.column_count(), 1);
-        assert!(ws.rows()[0].maximized_column.is_none());
+        assert!(ws.rows()[0].maximized_column_state(0).is_none());
 
-        // 3. consume_from_right pulling the sentinel from a 2-window maximized column transfers sentinel
+        // 3. consume_from_right pulling from a 2-window maximized column keeps the remaining column maximized
         let mut ws = Workspace::with_gaps(0, 0);
         ws.insert_window(1, Some(400)).unwrap();
         ws.insert_window(2, Some(600)).unwrap();
@@ -7888,16 +7972,15 @@ mod tests {
         assert_eq!(ws.columns()[1].windows(), &[3]);
         assert_eq!(
             ws.rows()[0]
-                .maximized_column
-                .as_ref()
+                .maximized_column_state(1)
                 .map(|m| m.sentinel_window),
             Some(3)
         );
 
-        // 4. remove_column_in_row clears maximized_column when removing the maximized column
+        // 4. remove_column_in_row removes the maximized column cleanly
         let removed = ws.remove_column_in_row(0, 1);
         assert!(removed.is_some());
-        assert!(ws.rows()[0].maximized_column.is_none());
+        assert!(ws.rows()[0].maximized_column_state(0).is_none());
     }
 
     #[test]

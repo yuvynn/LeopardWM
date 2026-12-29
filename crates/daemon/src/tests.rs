@@ -18820,8 +18820,10 @@ fn workspace_switch_marks_only_zero_owner_pixel_entrants_inert_while_keeping_mem
 }
 
 #[tokio::test]
-async fn fresh_scroll_paces_first_frame_without_resting_ops() {
-    if run_in_placement_test_process("tests::fresh_scroll_paces_first_frame_without_resting_ops") {
+async fn fresh_scroll_dispatches_moving_first_frame_immediately() {
+    if run_in_placement_test_process(
+        "tests::fresh_scroll_dispatches_moving_first_frame_immediately",
+    ) {
         return;
     }
     let _desktop = display_change_regression::FixtureDesktop::enter();
@@ -18862,7 +18864,7 @@ async fn fresh_scroll_paces_first_frame_without_resting_ops() {
         Some(200),
         Some(leopardwm_core_layout::Easing::Linear),
     );
-    assert!(app.should_pace_first_scroll_frame());
+    assert!(app.focused_workspace().unwrap().has_only_fresh_scroll_animations());
 
     #[allow(clippy::arc_with_non_send_sync)]
     let state = Arc::new(Mutex::new(app));
@@ -18876,61 +18878,48 @@ async fn fresh_scroll_paces_first_frame_without_resting_ops() {
         |_| {},
         quit_fallback::QuitTiming::default(),
     );
-    let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
+    let ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
 
     let before_ops = leopardwm_platform_win32::window_ops::snapshot();
-    let (borders_before, tabs_before) = {
+    {
         let mut s = state.lock().await;
-        let counts = (
-            s.border_show_count.load(Ordering::SeqCst),
-            s.tab_strip_update_count.load(Ordering::SeqCst),
-        );
         kick_animation_locked(
             &mut s,
             ctx.animation_worker,
             ctx.animation_active,
             ctx.last_frame_instant,
         );
-        counts
-    };
+    }
     assert!(*ctx.animation_active);
 
-    let Some(DaemonEvent::AnimationPaceReady { generation }) =
-        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-            .await
-            .unwrap()
-    else {
-        panic!("fresh scroll must pace first frame via AnimationPaceReady");
-    };
-    let after_pace_ops = leopardwm_platform_win32::window_ops::snapshot();
-    {
-        let s = state.lock().await;
-        assert_eq!(
-            after_pace_ops.self_ops.move_resize - before_ops.self_ops.move_resize,
-            0,
-            "pacing Frame 0 must issue zero SetWindowPos calls"
-        );
-        assert_eq!(s.border_show_count.load(Ordering::SeqCst), borders_before);
-        assert_eq!(s.tab_strip_update_count.load(Ordering::SeqCst), tabs_before);
-    }
-
-    *ctx.last_frame_instant = None;
-    handle_animation_pace_ready(&mut ctx, generation).await;
     let Some(DaemonEvent::AnimationFrameApplied(frame)) =
         tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
             .await
             .unwrap()
     else {
-        panic!("AnimationPaceReady must dispatch the first moving animation frame");
+        panic!("fresh scroll must immediately dispatch first moving animation frame");
     };
     assert!(frame.apply_result.is_ok());
+    let after_first_ops = leopardwm_platform_win32::window_ops::snapshot();
+    assert!(
+        after_first_ops.self_ops.move_resize > before_ops.self_ops.move_resize,
+        "first frame must move windows immediately without a resting Frame 0"
+    );
+    let first_x = leopardwm_platform_win32::get_window_visible_rect(owner.window_id)
+        .unwrap()
+        .x;
+    assert!(
+        first_x < 0,
+        "fresh scroll must advance past t = 0 on Frame 1, got x={first_x}"
+    );
 
-    // Pausing while a pace is in flight must clear animation_active without dispatching.
+    // Pausing before kickoff must leave animation_active false without dispatching.
     {
         let mut s = state.lock().await;
         s.focused_workspace_mut().unwrap().stop_animation();
         s.animation_inflight_request_id = None;
         *ctx.animation_active = false;
+        s.paused = true;
         s.focused_workspace_mut().unwrap().start_scroll_animation(
             0.0,
             viewport.width,
@@ -18943,16 +18932,7 @@ async fn fresh_scroll_paces_first_frame_without_resting_ops() {
             ctx.animation_active,
             ctx.last_frame_instant,
         );
-        s.paused = true;
     }
-    let Some(DaemonEvent::AnimationPaceReady { generation: g2 }) =
-        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-            .await
-            .unwrap()
-    else {
-        panic!("expected second pace ack");
-    };
-    handle_animation_pace_ready(&mut ctx, g2).await;
     assert!(!*ctx.animation_active);
     assert!(event_rx.try_recv().is_err());
 }
@@ -18983,7 +18963,6 @@ async fn first_scroll_frame_tracks_high_refresh_intervals() {
         }
         app.apply_layout().unwrap();
         let cancelled = app.apply_worker_cancelled.clone();
-        let epoch = app.apply_epoch.clone();
         let (event_tx, mut event_rx) = mpsc::channel(8);
         let worker =
             animation_worker::AnimationWorkerHandle::spawn(event_tx.clone(), cancelled.clone())
@@ -18996,45 +18975,8 @@ async fn first_scroll_frame_tracks_high_refresh_intervals() {
             Some(200),
             Some(leopardwm_core_layout::Easing::Linear),
         );
-        #[allow(clippy::arc_with_non_send_sync)]
-        let state = Arc::new(Mutex::new(app));
-        let (settings_tx, _settings_rx) = std::sync::mpsc::channel();
-        let settings_tx = Arc::new(settings_tx);
-        let quit = quit_fallback::QuitFallback::new(
-            cancelled,
-            epoch,
-            || {},
-            |_| {},
-            |_| {},
-            quit_fallback::QuitTiming::default(),
-        );
-        let mut ctx = test_event_loop_ctx!(&quit, &state, &event_tx, &settings_tx, &worker, false);
-        {
-            let mut s = state.lock().await;
-            kick_animation_locked(
-                &mut s,
-                ctx.animation_worker,
-                ctx.animation_active,
-                ctx.last_frame_instant,
-            );
-        }
-        assert!(
-            ctx.last_frame_instant.is_some(),
-            "scroll kickoff must record the first-frame start time"
-        );
-        let first_event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let DaemonEvent::AnimationPaceReady { generation } = first_event else {
-            panic!("expected paced animation kickoff event");
-        };
-        *ctx.last_frame_instant = Some(
-            std::time::Instant::now()
-                .checked_sub(Duration::from_millis(interval_ms))
-                .unwrap(),
-        );
-        handle_animation_pace_ready(&mut ctx, generation).await;
+        app.tick_fresh_scroll_animations(interval_ms);
+        assert!(app.send_animation_frame(&worker).unwrap());
         let Some(DaemonEvent::AnimationFrameApplied(frame)) =
             tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
@@ -19124,21 +19066,8 @@ async fn reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cach
         .await
         .unwrap()
         .unwrap();
-    let first_frame = match first_event {
-        DaemonEvent::AnimationPaceReady { generation } => {
-            *ctx.last_frame_instant = None;
-            handle_animation_pace_ready(&mut ctx, generation).await;
-            let Some(DaemonEvent::AnimationFrameApplied(frame)) =
-                tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-                    .await
-                    .unwrap()
-            else {
-                panic!("expected first forward frame");
-            };
-            frame
-        }
-        DaemonEvent::AnimationFrameApplied(frame) => frame,
-        _ => panic!("expected forward kickoff event"),
+    let DaemonEvent::AnimationFrameApplied(first_frame) = first_event else {
+        panic!("expected immediate forward frame kickoff");
     };
     assert!(first_frame.apply_result.is_ok());
     let first_offset = {
@@ -19180,13 +19109,14 @@ async fn reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cach
         .x;
     assert_eq!(landed_x, -64);
 
-    // One exact 1ms tick of this 4ms reverse targets the cached x=-48.
+    // One compositor-interval tick of this 4x reverse targets the cached x=-48.
+    let reverse_duration_ms = animation_worker::compositor_frame_interval_ms() * 4;
     {
         let mut s = state.lock().await;
         s.focused_workspace_mut().unwrap().start_scroll_animation(
             0.0,
             viewport.width,
-            Some(4),
+            Some(reverse_duration_ms),
             Some(leopardwm_core_layout::Easing::Linear),
         );
         kick_animation_locked(
@@ -19196,43 +19126,12 @@ async fn reverse_scroll_after_paced_landing_moves_first_frame_without_stale_cach
             ctx.last_frame_instant,
         );
     }
-    let first_event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let frame = match first_event {
-        DaemonEvent::AnimationPaceReady { generation } => {
-            *ctx.last_frame_instant = None;
-            handle_animation_pace_ready(&mut ctx, generation).await;
-            let Some(DaemonEvent::AnimationFrameApplied(frame)) =
-                tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-                    .await
-                    .unwrap()
-            else {
-                panic!("expected first reverse frame");
-            };
-            frame
-        }
-        DaemonEvent::AnimationFrameApplied(frame) => {
-            assert!(frame.apply_result.is_ok());
-            {
-                let mut s = state.lock().await;
-                assert!(matches!(
-                    s.handle_animation_placement_result(&frame),
-                    crate::layout_apply::AnimationPlacementResult::Current
-                ));
-            }
-            advance_and_dispatch_animation_frame(&mut ctx, 1).await;
-            let Some(DaemonEvent::AnimationFrameApplied(frame)) =
-                tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-                    .await
-                    .unwrap()
-            else {
-                panic!("expected first moving reverse frame");
-            };
-            frame
-        }
-        _ => panic!("expected reverse kickoff event"),
+    let Some(DaemonEvent::AnimationFrameApplied(frame)) =
+        tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected immediate first moving reverse frame");
     };
     assert!(frame.apply_result.is_ok());
     assert_eq!(

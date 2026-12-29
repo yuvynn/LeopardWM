@@ -367,17 +367,6 @@ impl Workspace {
                     if self.fullscreen_window == Some(window_id) {
                         self.fullscreen_window = None;
                     }
-                    if let Some(state) = row
-                        .maximized_column
-                        .as_mut()
-                        .filter(|m| m.sentinel_window == window_id)
-                    {
-                        if let Some(&next_sentinel) = column.windows().first() {
-                            state.sentinel_window = next_sentinel;
-                        } else {
-                            row.maximized_column = None;
-                        }
-                    }
 
                     if !column.is_empty() {
                         for &sibling in column.windows() {
@@ -693,23 +682,17 @@ impl Workspace {
             return Ok(());
         }
 
-        let maximized_source = self.rows[source_row]
-            .maximized_column
-            .as_ref()
-            .filter(|m| self.rows[source_row].columns[source_col].contains(m.sentinel_window));
-        let (width, cache) = if let Some(state) = maximized_source {
-            (state.original_width, state.width_fraction_cache.clone())
-        } else {
-            (
+        let (width, cache) = match &self.rows[source_row].columns[source_col].maximized_restore {
+            Some(restore) => (restore.original_width, restore.width_fraction_cache.clone()),
+            None => (
                 self.rows[source_row].columns[source_col].width(),
                 self.rows[source_row].columns[source_col]
                     .width_fraction_cache
                     .clone(),
-            )
+            ),
         };
 
         let _ = self.rows[source_row].columns[source_col].remove_at_index(source_win);
-        self.rows[source_row].on_window_removed_from_column(source_col, window_id);
         self.pending_min_size_clears.insert(window_id);
         if self.rows[source_row].columns[source_col].is_empty() {
             self.rows[source_row].columns.remove(source_col);

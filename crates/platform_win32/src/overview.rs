@@ -501,6 +501,19 @@ fn ease_inverse(easing: Easing, y: f32) -> f32 {
                 1.0 - (2.0 * (1.0 - y)).cbrt() / 2.0
             }
         }
+        Easing::Spring => {
+            let mut lo = 0.0_f32;
+            let mut hi = 1.0_f32;
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                if apply_easing(Easing::Spring, mid) < y {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        }
     }
 }
 
@@ -5158,6 +5171,7 @@ mod tests {
             Easing::EaseOut,
             Easing::EaseIn,
             Easing::EaseInOut,
+            Easing::Spring,
         ] {
             for i in 0..=10 {
                 let y = i as f32 / 10.0;

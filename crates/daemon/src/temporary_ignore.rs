@@ -473,8 +473,16 @@ impl AppState {
             && self.settle_interrupted_animations_for_recovery();
         let requires_post_animation_nudge =
             recovery_animation_landing || self.post_animation_nudge_pending;
+        let requires_sticky_compositor_nudge = if recovery_animation_landing {
+            std::mem::take(&mut self.animation_requires_compositor_nudge)
+                || self.config.layout.fit_unfocused
+                || self.sticky_compositor_nudge_pending
+        } else {
+            self.sticky_compositor_nudge_pending
+        };
         if recovery_animation_landing {
             self.post_animation_nudge_pending = true;
+            self.sticky_compositor_nudge_pending = requires_sticky_compositor_nudge;
         }
         match self.apply_layout() {
             Ok(LayoutApplyOutcome::Completed) => {}
@@ -482,6 +490,9 @@ impl AppState {
             Err(error) => {
                 if requires_post_animation_nudge {
                     self.post_animation_nudge_pending = true;
+                }
+                if requires_sticky_compositor_nudge {
+                    self.sticky_compositor_nudge_pending = true;
                 }
                 self.idle_layout_reapply_failures =
                     self.idle_layout_reapply_failures.saturating_add(1);

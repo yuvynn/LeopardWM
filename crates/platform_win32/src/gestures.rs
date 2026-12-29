@@ -31,6 +31,10 @@ pub enum GestureEvent {
     ScrollUp,
     /// Modifier + mouse wheel scroll down
     ScrollDown,
+    /// Secondary modifier + mouse wheel scroll up
+    SecondaryScrollUp,
+    /// Secondary modifier + mouse wheel scroll down
+    SecondaryScrollDown,
 }
 
 impl GestureEvent {
@@ -43,6 +47,8 @@ impl GestureEvent {
             Self::SwipeDown => "swipe_down",
             Self::ScrollUp => "scroll_up",
             Self::ScrollDown => "scroll_down",
+            Self::SecondaryScrollUp => "secondary_scroll_up",
+            Self::SecondaryScrollDown => "secondary_scroll_down",
         }
     }
 }
@@ -175,13 +181,19 @@ impl ClassifierKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollSlot {
+    Primary,
+    Secondary,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct WheelGestureInput {
     now_ms: u128,
     axis: WheelAxis,
     delta: i32,
     flags: u32,
-    mods_held: bool,
+    nav_slot: Option<ScrollSlot>,
     swipe_candidate: bool,
 }
 
@@ -213,6 +225,7 @@ struct WheelGestureResult {
 
 struct WheelGestureEngine {
     navigation_mode: WheelMode,
+    navigation_slot: Option<ScrollSlot>,
     navigation_burst_count: u32,
     navigation_last_event_ms: Option<u128>,
     navigation_stream_started_ms: Option<u128>,
@@ -221,6 +234,7 @@ struct WheelGestureEngine {
     navigation_stream_emitted: u32,
     navigation_stream_suppressed: u32,
     navigation_stream_flags: u32,
+    win_masked_in_stream: bool,
     swipe_accum_x: i32,
     swipe_accum_y: i32,
     swipe_last_event_ms: Option<u128>,
@@ -230,6 +244,7 @@ impl WheelGestureEngine {
     fn new() -> Self {
         Self {
             navigation_mode: WheelMode::Discrete,
+            navigation_slot: None,
             navigation_burst_count: 0,
             navigation_last_event_ms: None,
             navigation_stream_started_ms: None,
@@ -238,6 +253,7 @@ impl WheelGestureEngine {
             navigation_stream_emitted: 0,
             navigation_stream_suppressed: 0,
             navigation_stream_flags: 0,
+            win_masked_in_stream: false,
             swipe_accum_x: 0,
             swipe_accum_y: 0,
             swipe_last_event_ms: None,
@@ -245,8 +261,10 @@ impl WheelGestureEngine {
     }
 
     fn process(&mut self, input: WheelGestureInput) -> WheelGestureResult {
-        if input.axis == WheelAxis::Vertical && input.mods_held {
-            return self.process_navigation(input);
+        if input.axis == WheelAxis::Vertical {
+            if let Some(slot) = input.nav_slot {
+                return self.process_navigation(input, slot);
+            }
         }
         if input.swipe_candidate {
             return self.process_swipe(input);
@@ -261,7 +279,11 @@ impl WheelGestureEngine {
         }
     }
 
-    fn process_navigation(&mut self, input: WheelGestureInput) -> WheelGestureResult {
+    fn process_navigation(
+        &mut self,
+        input: WheelGestureInput,
+        slot: ScrollSlot,
+    ) -> WheelGestureResult {
         if input.delta == 0 {
             return WheelGestureResult {
                 event: None,
@@ -274,7 +296,11 @@ impl WheelGestureEngine {
         }
 
         let mut trace = EngineTrace::default();
-        if let Some(last_event_ms) = self.navigation_last_event_ms {
+        let slot_changed = self.navigation_slot.is_some_and(|prev| prev != slot);
+        if slot_changed {
+            self.reset_navigation_stream();
+            self.navigation_burst_count = 1;
+        } else if let Some(last_event_ms) = self.navigation_last_event_ms {
             let gap_ms = input.now_ms.saturating_sub(last_event_ms);
             if gap_ms > STREAM_END_MS {
                 if self.navigation_mode == WheelMode::Stream {
@@ -296,6 +322,7 @@ impl WheelGestureEngine {
         } else {
             self.navigation_burst_count = 1;
         }
+        self.navigation_slot = Some(slot);
         self.navigation_last_event_ms = Some(input.now_ms);
         self.navigation_stream_flags |= input.flags;
 
@@ -319,7 +346,7 @@ impl WheelGestureEngine {
             if self.navigation_accum.abs() < WHEEL_DELTA {
                 None
             } else {
-                let event = scroll_event(self.navigation_accum);
+                let event = scroll_event(slot, self.navigation_accum);
                 self.navigation_accum %= WHEEL_DELTA;
                 self.navigation_cooldown_until_ms = Some(input.now_ms + NAVIGATION_COOLDOWN_MS);
                 if self.navigation_mode == WheelMode::Stream {
@@ -380,20 +407,23 @@ impl WheelGestureEngine {
 
     fn reset_navigation_stream(&mut self) {
         self.navigation_mode = WheelMode::Discrete;
+        self.navigation_slot = None;
         self.navigation_accum = 0;
         self.navigation_cooldown_until_ms = None;
         self.navigation_stream_started_ms = None;
         self.navigation_stream_emitted = 0;
         self.navigation_stream_suppressed = 0;
         self.navigation_stream_flags = 0;
+        self.win_masked_in_stream = false;
     }
 }
 
-fn scroll_event(delta: i32) -> GestureEvent {
-    if delta > 0 {
-        GestureEvent::ScrollUp
-    } else {
-        GestureEvent::ScrollDown
+fn scroll_event(slot: ScrollSlot, delta: i32) -> GestureEvent {
+    match (slot, delta > 0) {
+        (ScrollSlot::Primary, true) => GestureEvent::ScrollUp,
+        (ScrollSlot::Primary, false) => GestureEvent::ScrollDown,
+        (ScrollSlot::Secondary, true) => GestureEvent::SecondaryScrollUp,
+        (ScrollSlot::Secondary, false) => GestureEvent::SecondaryScrollDown,
     }
 }
 
@@ -405,6 +435,9 @@ struct GestureAccumState {
 /// Modifier flags for scroll wheel navigation, stored as a bitmask.
 /// Bit 0 = Ctrl, Bit 1 = Alt, Bit 2 = Shift, Bit 3 = Win.
 static SCROLL_MODIFIER_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x03); // default: Ctrl + Alt
+/// Secondary modifier flags for scroll wheel navigation (default: Win + Shift).
+static SECONDARY_SCROLL_MODIFIER_FLAGS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0x0C); // default: Shift + Win
 
 static GESTURE_SENDER: std::sync::Mutex<Option<mpsc::Sender<GestureEvent>>> =
     std::sync::Mutex::new(None);
@@ -517,24 +550,56 @@ pub fn set_scroll_modifier(modifier_str: &str) {
     );
 }
 
-fn parse_scroll_modifier(modifier_str: &str) -> u8 {
-    if modifier_str.trim().eq_ignore_ascii_case("none") {
-        return 0;
-    }
+/// Set the secondary modifier keys required for horizontal/secondary scroll wheel navigation.
+///
+/// "none" or empty disables secondary scroll navigation; unrecognized values fall back to Win+Shift.
+pub fn set_secondary_scroll_modifier(modifier_str: &str) {
+    let flags = parse_secondary_scroll_modifier(modifier_str);
+    SECONDARY_SCROLL_MODIFIER_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+    tracing::debug!(
+        "Secondary scroll modifier set to: {} (flags=0x{:02x})",
+        leopardwm_ipc::log_text::text(modifier_str),
+        flags
+    );
+}
+
+fn parse_modifier_tokens(modifier_str: &str) -> u8 {
     let mut flags: u8 = 0;
     for part in modifier_str.split('+') {
         match part.trim().to_lowercase().as_str() {
             "ctrl" | "control" => flags |= 0x01,
             "alt" | "menu" => flags |= 0x02,
             "shift" => flags |= 0x04,
-            "win" | "super" => flags |= 0x08,
+            "win" | "super" | "meta" => flags |= 0x08,
             _ => {}
         }
     }
-    if flags == 0 {
-        flags = 0x03;
-    }
     flags
+}
+
+fn parse_scroll_modifier(modifier_str: &str) -> u8 {
+    if modifier_str.trim().eq_ignore_ascii_case("none") {
+        return 0;
+    }
+    let flags = parse_modifier_tokens(modifier_str);
+    if flags == 0 {
+        0x03
+    } else {
+        flags
+    }
+}
+
+fn parse_secondary_scroll_modifier(modifier_str: &str) -> u8 {
+    let trimmed = modifier_str.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return 0;
+    }
+    let flags = parse_modifier_tokens(trimmed);
+    if flags == 0 {
+        0x0C
+    } else {
+        flags
+    }
 }
 
 /// Enable or disable wheel-based swipes without changing modifier navigation
@@ -709,20 +774,60 @@ fn start_gesture_thread(raw_input: bool) -> Result<(GestureHandle, Option<String
     ))
 }
 
-fn scroll_modifiers_held(flags: u8) -> bool {
+fn current_modifier_mask() -> u8 {
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
     const VK_SHIFT: i32 = 0x10;
     const VK_LWIN: i32 = 0x5B;
     const VK_RWIN: i32 = 0x5C;
 
-    flags != 0
-        && (flags & 0x01 == 0 || unsafe { GetAsyncKeyState(VK_CONTROL) } < 0)
-        && (flags & 0x02 == 0 || unsafe { GetAsyncKeyState(VK_MENU) } < 0)
-        && (flags & 0x04 == 0 || unsafe { GetAsyncKeyState(VK_SHIFT) } < 0)
-        && (flags & 0x08 == 0
-            || unsafe { GetAsyncKeyState(VK_LWIN) } < 0
-            || unsafe { GetAsyncKeyState(VK_RWIN) } < 0)
+    let mut mask = 0u8;
+    if unsafe { GetAsyncKeyState(VK_CONTROL) } < 0 {
+        mask |= 0x01;
+    }
+    if unsafe { GetAsyncKeyState(VK_MENU) } < 0 {
+        mask |= 0x02;
+    }
+    if unsafe { GetAsyncKeyState(VK_SHIFT) } < 0 {
+        mask |= 0x04;
+    }
+    if unsafe { GetAsyncKeyState(VK_LWIN) } < 0 || unsafe { GetAsyncKeyState(VK_RWIN) } < 0 {
+        mask |= 0x08;
+    }
+    mask
+}
+
+fn match_scroll_slot(held_mask: u8, primary_flags: u8, secondary_flags: u8) -> Option<ScrollSlot> {
+    if secondary_flags != 0 && held_mask == secondary_flags {
+        Some(ScrollSlot::Secondary)
+    } else if primary_flags != 0 && held_mask == primary_flags {
+        Some(ScrollSlot::Primary)
+    } else {
+        None
+    }
+}
+
+/// Tap an unassigned key (`vkE8`) when Win is held so releasing Win after
+/// wheel navigation doesn't pop up the Windows Start menu.
+unsafe fn send_win_menu_mask() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    const VK_MENU_MASK: u16 = 0xE8;
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(VK_MENU_MASK),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: crate::user_press::SELF_INJECTED_INPUT_TAG,
+            },
+        },
+    };
+    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
+    SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
 fn send_gesture_event(event: GestureEvent) {
@@ -834,7 +939,13 @@ unsafe extern "system" fn gesture_mouse_hook_proc(
             let mouse_struct = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             let delta = (mouse_struct.mouseData >> 16) as i16 as i32;
             let modifier_flags = SCROLL_MODIFIER_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
-            let mods_held = axis == WheelAxis::Vertical && scroll_modifiers_held(modifier_flags);
+            let secondary_flags =
+                SECONDARY_SCROLL_MODIFIER_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+            let held_mask = current_modifier_mask();
+            let nav_slot = (axis == WheelAxis::Vertical)
+                .then(|| match_scroll_slot(held_mask, modifier_flags, secondary_flags))
+                .flatten();
+            let mods_held = nav_slot.is_some();
             let swipe_candidate = wheel_swipe_candidate(
                 mouse_struct.flags,
                 RAW_GESTURES_ACTIVE.load(Ordering::Acquire),
@@ -843,14 +954,22 @@ unsafe extern "system" fn gesture_mouse_hook_proc(
 
             let mut state_guard = GESTURE_STATE.lock().unwrap_or_else(recover_poisoned_mutex);
             if let Some(state) = state_guard.as_mut() {
+                if held_mask & 0x08 == 0 {
+                    state.engine.win_masked_in_stream = false;
+                }
                 let result = state.engine.process(WheelGestureInput {
                     now_ms: state.started_at.elapsed().as_millis(),
                     axis,
                     delta,
                     flags: mouse_struct.flags,
-                    mods_held,
+                    nav_slot,
                     swipe_candidate,
                 });
+
+                if result.consume && (held_mask & 0x08 != 0) && !state.engine.win_masked_in_stream {
+                    send_win_menu_mask();
+                    state.engine.win_masked_in_stream = true;
+                }
 
                 emit_wheel_diagnostics(
                     axis,
@@ -964,9 +1083,59 @@ mod tests {
             axis,
             delta,
             flags,
-            mods_held,
+            nav_slot: mods_held.then_some(ScrollSlot::Primary),
             swipe_candidate: flags & LLMHF_INJECTED != 0,
         }
+    }
+
+    #[test]
+    fn secondary_scroll_slot_matches_win_shift_without_colliding_with_win() {
+        let win = parse_scroll_modifier("Win");
+        let win_shift = parse_secondary_scroll_modifier("Win+Shift");
+        assert_eq!(win, 0x08);
+        assert_eq!(win_shift, 0x0C);
+        assert_eq!(match_scroll_slot(0x08, win, win_shift), Some(ScrollSlot::Primary));
+        assert_eq!(
+            match_scroll_slot(0x0C, win, win_shift),
+            Some(ScrollSlot::Secondary)
+        );
+        assert_eq!(match_scroll_slot(0x04, win, win_shift), None);
+        assert_eq!(parse_secondary_scroll_modifier("none"), 0);
+        assert_eq!(parse_secondary_scroll_modifier(""), 0);
+
+        let mut engine = WheelGestureEngine::new();
+        let sec_up = engine.process(WheelGestureInput {
+            now_ms: 0,
+            axis: WheelAxis::Vertical,
+            delta: 120,
+            flags: 0,
+            nav_slot: Some(ScrollSlot::Secondary),
+            swipe_candidate: false,
+        });
+        assert_eq!(sec_up.event, Some(GestureEvent::SecondaryScrollUp));
+        assert!(sec_up.consume);
+
+        let sec_down = engine.process(WheelGestureInput {
+            now_ms: 200,
+            axis: WheelAxis::Vertical,
+            delta: -120,
+            flags: 0,
+            nav_slot: Some(ScrollSlot::Secondary),
+            swipe_candidate: false,
+        });
+        assert_eq!(sec_down.event, Some(GestureEvent::SecondaryScrollDown));
+        assert!(sec_down.consume);
+
+        let pri_up = engine.process(WheelGestureInput {
+            now_ms: 220,
+            axis: WheelAxis::Vertical,
+            delta: 120,
+            flags: 0,
+            nav_slot: Some(ScrollSlot::Primary),
+            swipe_candidate: false,
+        });
+        assert_eq!(pri_up.event, Some(GestureEvent::ScrollUp));
+        assert!(pri_up.consume);
     }
 
     #[test]
@@ -1219,7 +1388,7 @@ mod tests {
                 sample.axis,
                 sample.delta,
                 sample.flags,
-                sample.mods_held,
+                sample.nav_slot.is_some(),
                 sample.swipe_candidate,
                 &result,
             );
@@ -1426,7 +1595,7 @@ mod tests {
                 sample.axis,
                 sample.delta,
                 sample.flags,
-                sample.mods_held,
+                sample.nav_slot.is_some(),
                 sample.swipe_candidate,
                 &result,
             );
@@ -1439,7 +1608,7 @@ mod tests {
                 sample.axis,
                 sample.delta,
                 sample.flags,
-                sample.mods_held,
+                sample.nav_slot.is_some(),
                 sample.swipe_candidate,
                 &result,
             );

@@ -219,7 +219,6 @@ impl From<WorkspaceRepr> for Workspace {
                 focused_window_in_column: repr.focused_window_in_column.unwrap_or(0),
                 scroll_offset: repr.scroll_offset.unwrap_or(0.0),
                 active_animation: None,
-                maximized_column: None,
                 fit_release: Default::default(),
                 edge_alignment: None,
             };
@@ -793,23 +792,6 @@ impl Workspace {
                 .flatten();
             let removed_rows: Vec<WorkspaceRow> = self.rows.drain(new_count..).collect();
             for mut removed in removed_rows {
-                if let Some(state) = removed.maximized_column.take() {
-                    if self.rows[target_row_idx].maximized_column.is_none()
-                        && removed
-                            .columns
-                            .iter()
-                            .any(|c| c.contains(state.sentinel_window))
-                    {
-                        self.rows[target_row_idx].maximized_column = Some(state);
-                    } else if let Some(col) = removed
-                        .columns
-                        .iter_mut()
-                        .find(|c| c.contains(state.sentinel_window))
-                    {
-                        col.set_width(state.original_width);
-                        col.width_fraction_cache = state.width_fraction_cache;
-                    }
-                }
                 self.rows[target_row_idx]
                     .columns
                     .append(&mut removed.columns);

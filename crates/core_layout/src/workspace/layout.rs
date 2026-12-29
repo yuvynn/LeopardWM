@@ -355,11 +355,24 @@ impl Workspace {
     /// This is similar to `compute_placements` but uses `effective_scroll_offset()`
     /// per row to support smooth scrolling animations.
     pub fn compute_placements_animated(&self, viewport: Rect) -> Vec<WindowPlacement> {
+        let vis_w = self.visible_width(viewport.width);
         let offsets: Vec<i32> = self
             .rows
             .iter()
-            .map(|r| match &r.active_animation {
-                Some(anim) => anim.current_offset().round() as i32,
+            .enumerate()
+            .map(|(row_idx, r)| match &r.active_animation {
+                Some(anim) => {
+                    let raw = anim.current_offset();
+                    let clamped = if !self.center_past_edges && r.edge_alignment.is_none() {
+                        let max_scroll = (self.total_width_for_row(row_idx) - vis_w).max(0) as f64;
+                        let min_bound = 0.0_f64.min(anim.start_offset).min(anim.target_offset);
+                        let max_bound = max_scroll.max(anim.start_offset).max(anim.target_offset);
+                        raw.clamp(min_bound, max_bound)
+                    } else {
+                        raw
+                    };
+                    clamped.round() as i32
+                }
                 None => r.scroll_offset.round() as i32,
             })
             .collect();

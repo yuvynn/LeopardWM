@@ -1374,6 +1374,17 @@ input[type="range"]::-webkit-slider-thumb {
         <p class="section-desc" data-i18n="settings.text.transition_timing_durations_in_milliseconds_0_snaps_instantly"></p>
         <div class="card">
           <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.animation.preset.label"></div><div class="field-desc" data-i18n="settings.animation.preset.description"></div></div>
+            <div class="combobox" id="cb-animation-preset" data-no-config="">
+              <button class="combobox-trigger" type="button"><span class="combobox-text" data-i18n="settings.text.preset_default"></span><svg class="combobox-chevron" viewBox="0 0 12 12"><path d="M2.15 4.65a.5.5 0 01.7 0L6 7.79l3.15-3.14a.5.5 0 11.7.7l-3.5 3.5a.5.5 0 01-.7 0l-3.5-3.5a.5.5 0 010-.7z"/></svg></button>
+              <div class="combobox-popup">
+                <div class="combobox-option selected" data-value="default" data-i18n="settings.text.preset_default"></div>
+                <div class="combobox-option" data-value="pond" data-i18n="settings.text.preset_pond"></div>
+                <div class="combobox-option" data-value="custom" data-i18n="settings.text.preset_custom"></div>
+              </div>
+            </div>
+          </div>
+          <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.animation.layout_duration_ms.label"></div><div class="field-desc" data-i18n="settings.animation.layout_duration_ms.description"></div></div>
             <input type="number" id="animation-layout_duration_ms" min="0" max="2000">
           </div>
@@ -1398,6 +1409,7 @@ input[type="range"]::-webkit-slider-thumb {
                 <div class="combobox-option" data-value="ease_in" data-i18n="settings.text.ease_in"></div>
                 <div class="combobox-option selected" data-value="ease_out" data-i18n="settings.text.ease_out"></div>
                 <div class="combobox-option" data-value="ease_in_out" data-i18n="settings.text.ease_in_out"></div>
+                <div class="combobox-option" data-value="spring" data-i18n="settings.text.spring"></div>
               </div>
             </div>
           </div>
@@ -1480,6 +1492,18 @@ input[type="range"]::-webkit-slider-thumb {
           <div class="field">
             <div class="field-info"><div class="field-label" id="lbl-scroll-down" data-i18n="settings.gestures.scroll_down.label"></div><div class="field-desc" data-i18n="settings.gestures.scroll_down.description"></div></div>
             <div class="combobox" id="cb-gestures-scroll_down" data-value="focus_prev"></div>
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.gestures.secondary_scroll_modifier.label"></div><div class="field-desc" data-i18n="settings.gestures.secondary_scroll_modifier.description"></div></div>
+            <input type="text" id="gestures-secondary_scroll_modifier" data-i18n-placeholder="settings.gestures.secondary_scroll_modifier.placeholder">
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" id="lbl-secondary-scroll-up" data-i18n="settings.gestures.secondary_scroll_up.label"></div><div class="field-desc" data-i18n="settings.gestures.secondary_scroll_up.description"></div></div>
+            <div class="combobox" id="cb-gestures-secondary_scroll_up" data-value="focus_left"></div>
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" id="lbl-secondary-scroll-down" data-i18n="settings.gestures.secondary_scroll_down.label"></div><div class="field-desc" data-i18n="settings.gestures.secondary_scroll_down.description"></div></div>
+            <div class="combobox" id="cb-gestures-secondary_scroll_down" data-value="focus_right"></div>
           </div>
         </div>
       </div>
@@ -2077,6 +2101,10 @@ function init(cfg) {
   setCb('cb-gestures-swipe_down', cfg.gestures.swipe_down, true);
   setCb('cb-gestures-scroll_up', cfg.gestures.scroll_up, true);
   setCb('cb-gestures-scroll_down', cfg.gestures.scroll_down, true);
+  var secMod = cfg.gestures.secondary_scroll_modifier != null ? cfg.gestures.secondary_scroll_modifier : 'Win+Shift';
+  setVal('gestures-secondary_scroll_modifier', secMod.trim().toLowerCase() === 'none' ? '' : secMod);
+  setCb('cb-gestures-secondary_scroll_up', cfg.gestures.secondary_scroll_up != null ? cfg.gestures.secondary_scroll_up : 'focus_left', true);
+  setCb('cb-gestures-secondary_scroll_down', cfg.gestures.secondary_scroll_down != null ? cfg.gestures.secondary_scroll_down : 'focus_right', true);
   gestureCaptureSecs = (cfg.gestures && cfg.gestures.diagnostic_capture_secs) || 0;
   updateScrollLabels();
 
@@ -2091,6 +2119,7 @@ function init(cfg) {
   setVal('animation-scroll_duration_ms', anim.scroll_duration_ms != null ? anim.scroll_duration_ms : 200);
   setVal('animation-overview_duration_ms', anim.overview_duration_ms != null ? anim.overview_duration_ms : 150);
   setCb('cb-animation-easing', anim.easing || 'ease_out');
+  syncAnimationPreset();
   setChecked('animation-reduce_motion_on_battery', anim.reduce_motion_on_battery !== false);
 
   var wsNames = (cfg.workspaces && cfg.workspaces.names) || [];
@@ -2170,6 +2199,33 @@ function refreshCommandLabels() {
   });
 }
 
+var ANIMATION_PRESETS = {
+  default: { layout_duration_ms: 150, workspace_switch_duration_ms: 200, scroll_duration_ms: 200, overview_duration_ms: 150, easing: 'ease_out' },
+  pond: { layout_duration_ms: 320, workspace_switch_duration_ms: 300, scroll_duration_ms: 280, overview_duration_ms: 280, easing: 'spring' }
+};
+function syncAnimationPreset() {
+  var cb = document.getElementById('cb-animation-preset');
+  if (!cb) return;
+  var cur = {
+    layout_duration_ms: num('animation-layout_duration_ms'),
+    workspace_switch_duration_ms: num('animation-workspace_switch_duration_ms'),
+    scroll_duration_ms: num('animation-scroll_duration_ms'),
+    overview_duration_ms: num('animation-overview_duration_ms'),
+    easing: cbVal('cb-animation-easing')
+  };
+  var matched = 'custom';
+  Object.keys(ANIMATION_PRESETS).forEach(function(name) {
+    var p = ANIMATION_PRESETS[name];
+    if (cur.layout_duration_ms === p.layout_duration_ms &&
+        cur.workspace_switch_duration_ms === p.workspace_switch_duration_ms &&
+        cur.scroll_duration_ms === p.scroll_duration_ms &&
+        cur.overview_duration_ms === p.overview_duration_ms &&
+        cur.easing === p.easing) {
+      matched = name;
+    }
+  });
+  setCb('cb-animation-preset', matched);
+}
 function updateScrollLabels() {
   var mod = readScrollModifier();
   var modDisplay = mod.split('+').map(function(s) { return s.trim(); }).join(' + ');
@@ -2177,6 +2233,13 @@ function updateScrollLabels() {
   var dn = document.getElementById('lbl-scroll-down');
   if (up) up.textContent = mod === 'none' ? t('settings.text.scroll_up_modifier_off') : t('settings.text.modifier_scroll_up', {modifier:modDisplay});
   if (dn) dn.textContent = mod === 'none' ? t('settings.text.scroll_down_modifier_off') : t('settings.text.modifier_scroll_down', {modifier:modDisplay});
+
+  var secMod = typeof readSecondaryScrollModifier === 'function' ? readSecondaryScrollModifier() : 'Win+Shift';
+  var secDisplay = secMod.split('+').map(function(s) { return s.trim(); }).join(' + ');
+  var secUp = document.getElementById('lbl-secondary-scroll-up');
+  var secDn = document.getElementById('lbl-secondary-scroll-down');
+  if (secUp) secUp.textContent = secMod === 'none' ? t('settings.gestures.secondary_scroll_up.label') : t('settings.text.modifier_scroll_up', {modifier:secDisplay});
+  if (secDn) secDn.textContent = secMod === 'none' ? t('settings.gestures.secondary_scroll_down.label') : t('settings.text.modifier_scroll_down', {modifier:secDisplay});
 }
 
 /* Build gesture comboboxes from CMD_ORDER/CMD_LABELS */
@@ -2194,7 +2257,7 @@ function initGestureCombo(id) {
     '<div class="combobox-popup">' + options + '</div>';
   initCombobox(cb);
 }
-['cb-gestures-swipe_left','cb-gestures-swipe_right','cb-gestures-swipe_up','cb-gestures-swipe_down','cb-gestures-scroll_up','cb-gestures-scroll_down'].forEach(initGestureCombo);
+['cb-gestures-swipe_left','cb-gestures-swipe_right','cb-gestures-swipe_up','cb-gestures-swipe_down','cb-gestures-scroll_up','cb-gestures-scroll_down','cb-gestures-secondary_scroll_up','cb-gestures-secondary_scroll_down'].forEach(initGestureCombo);
 
 /* Show key chords with friendly symbols (Bracket_Left -> [). Both the
    token and the symbol alias parse to the same key, and the catalog now
@@ -2943,6 +3006,9 @@ function readConfig(splitReads) {
       swipe_left: cbVal('cb-gestures-swipe_left'), swipe_right: cbVal('cb-gestures-swipe_right'),
       swipe_up: cbVal('cb-gestures-swipe_up'), swipe_down: cbVal('cb-gestures-swipe_down'),
       scroll_up: cbVal('cb-gestures-scroll_up'), scroll_down: cbVal('cb-gestures-scroll_down'),
+      secondary_scroll_modifier: typeof readSecondaryScrollModifier === 'function' ? readSecondaryScrollModifier() : 'Win+Shift',
+      secondary_scroll_up: cbVal('cb-gestures-secondary_scroll_up'),
+      secondary_scroll_down: cbVal('cb-gestures-secondary_scroll_down'),
       diagnostic_capture_secs: gestureCaptureSecs
     },
     snap_hints: {
@@ -3024,6 +3090,13 @@ function readScrollModifier() {
   var tr = document.querySelector('#hotkeys-body tr[data-special="scroll_modifier"]');
   if (!tr) return 'Ctrl+Alt';
   var value = tr.querySelector('.hk-key').value.trim();
+  return !value || value.toLowerCase() === 'none' ? 'none' : value;
+}
+
+function readSecondaryScrollModifier() {
+  var el = document.getElementById('gestures-secondary_scroll_modifier');
+  if (!el || typeof el.value !== 'string') return 'Win+Shift';
+  var value = el.value.trim();
   return !value || value.toLowerCase() === 'none' ? 'none' : value;
 }
 
@@ -3260,9 +3333,33 @@ document.querySelectorAll('input[type="text"], input[type="number"]').forEach(fu
   el.addEventListener('input', function() {
     delete el._rejectedSplitText;
     el._splitRevision = (el._splitRevision || 0) + 1;
+    if (el.id === 'gestures-secondary_scroll_modifier') updateScrollLabels();
+    if (el.id && el.id.indexOf('animation-') === 0) syncAnimationPreset();
     autoSave(500);
   });
 });
+(function() {
+  var presetCb = document.getElementById('cb-animation-preset');
+  if (presetCb && presetCb.addEventListener) {
+    presetCb.addEventListener('change', function() {
+      var p = ANIMATION_PRESETS[presetCb.dataset.value];
+      if (!p) return;
+      setVal('animation-layout_duration_ms', p.layout_duration_ms);
+      setVal('animation-workspace_switch_duration_ms', p.workspace_switch_duration_ms);
+      setVal('animation-scroll_duration_ms', p.scroll_duration_ms);
+      setVal('animation-overview_duration_ms', p.overview_duration_ms);
+      setCb('cb-animation-easing', p.easing);
+      autoSave(0);
+    });
+  }
+  var easingCb = document.getElementById('cb-animation-easing');
+  if (easingCb) {
+    var easingPopup = easingCb.querySelector('.combobox-popup');
+    if (easingPopup && easingPopup.addEventListener) {
+      easingPopup.addEventListener('click', function() { setTimeout(syncAnimationPreset, 0); });
+    }
+  }
+})();
 /* Troubleshooting */
 (function() {
   if (!document.getElementById('troubleshooting-health')) return;
@@ -3920,7 +4017,7 @@ global.document = {
 global.autoSave = () => {};
 global.escAttr = s => s || '';
 global.wrapAllInputs = global.addPresetRow = global.refreshDefaultWidthPresetOptions = () => {};
-global.loadHotkeysSorted = global.renderFailedHotkeys = global.addRuleRow = global.updateScrollLabels = () => {};
+global.loadHotkeysSorted = global.renderFailedHotkeys = global.addRuleRow = global.updateScrollLabels = global.syncAnimationPreset = () => {};
 global.deleteIcon = '';
 eval(section('function init(cfg)', '/* ── Delete icon'));
 eval(section('/* Debounced: text and number inputs */', '/* Troubleshooting */'));

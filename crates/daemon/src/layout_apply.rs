@@ -614,7 +614,6 @@ impl AppState {
             &maximized,
             leopardwm_platform_win32::is_placement_parked,
         );
-        self.pending_animation_pace = None;
         self.animation_inflight_request_id = None;
         let dispatched_placements = self.apply_physical_projection(dispatched_placements);
 
@@ -736,6 +735,8 @@ impl AppState {
         }
         let preserve_recovery_post_animation_nudge =
             self.pending_idle_layout_reapply && self.post_animation_nudge_pending;
+        let preserve_recovery_sticky_nudge =
+            self.pending_idle_layout_reapply && self.sticky_compositor_nudge_pending;
         if !self.pending_apply_workers.is_empty() {
             return Err(anyhow!(
                 "Layout application skipped: previous timed-out apply worker is still finishing"
@@ -843,6 +844,9 @@ impl AppState {
                     self.applying_layout = false;
                     if preserve_recovery_post_animation_nudge {
                         self.post_animation_nudge_pending = true;
+                    }
+                    if preserve_recovery_sticky_nudge {
+                        self.sticky_compositor_nudge_pending = true;
                     }
                     return Err(error);
                 }
@@ -1005,6 +1009,9 @@ impl AppState {
         self.applying_layout = false;
         if result.is_err() && preserve_recovery_post_animation_nudge {
             self.post_animation_nudge_pending = true;
+        }
+        if result.is_err() && preserve_recovery_sticky_nudge {
+            self.sticky_compositor_nudge_pending = true;
         }
 
         if result.is_ok() && !deferred_by_recovery_barrier {
@@ -1170,6 +1177,7 @@ impl AppState {
         // nudge. Nudging routine applies causes visible 1 px wobble in Zen, Slack,
         // and Cascadia during ordinary focus changes, drags, and window events.
         let post_animation_nudge = std::mem::take(&mut self.post_animation_nudge_pending);
+        let sticky_compositor_nudge = std::mem::take(&mut self.sticky_compositor_nudge_pending);
         #[cfg(test)]
         let injected_behavior = self.injected_apply_placements_behavior.clone();
         #[cfg(test)]
@@ -1340,11 +1348,12 @@ impl AppState {
                         post_animation_nudge,
                     )
                 } else {
-                    leopardwm_platform_win32::apply_placements(
+                    leopardwm_platform_win32::apply_placements_with_compositor_nudge(
                         &all_placements,
                         &platform_config,
                         None,
                         post_animation_nudge,
+                        sticky_compositor_nudge,
                     )
                     .map(|result| (result, std::collections::HashSet::new()))
                 } {

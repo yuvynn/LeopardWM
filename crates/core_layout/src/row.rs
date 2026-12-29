@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::animation::ScrollAnimation;
-use crate::column::Column;
+use crate::column::{Column, MaximizedColumnRestore};
 use crate::types::WindowId;
 use crate::workspace::MaximizedColumnState;
 
@@ -25,9 +25,6 @@ pub struct WorkspaceRow {
     /// Active scroll animation for this row, if any.
     #[serde(skip)]
     pub(crate) active_animation: Option<ScrollAnimation>,
-    /// State for maximized column toggle within this row.
-    #[serde(skip)]
-    pub(crate) maximized_column: Option<MaximizedColumnState>,
     #[serde(skip)]
     pub(crate) fit_release: std::cell::RefCell<Option<FitRelease>>,
     #[serde(skip)]
@@ -62,7 +59,6 @@ impl Default for WorkspaceRow {
             focused_window_in_column: 0,
             scroll_offset: 0.0,
             active_animation: None,
-            maximized_column: None,
             fit_release: Default::default(),
             edge_alignment: None,
         }
@@ -104,9 +100,9 @@ impl WorkspaceRow {
     pub fn column_restore_width(&self, index: usize) -> Option<i32> {
         let column = self.columns.get(index)?;
         Some(
-            self.maximized_column
+            column
+                .maximized_restore
                 .as_ref()
-                .filter(|state| column.contains(state.sentinel_window))
                 .map_or(column.width(), |state| state.original_width),
         )
     }
@@ -114,17 +110,17 @@ impl WorkspaceRow {
     /// Capture maximization state for the specified column.
     pub fn maximized_column_state(&self, index: usize) -> Option<MaximizedColumnState> {
         let column = self.columns.get(index)?;
-        self.maximized_column
-            .as_ref()
-            .filter(|state| column.contains(state.sentinel_window))
-            .cloned()
+        let restore = column.maximized_restore.as_ref()?;
+        let sentinel_window = *column.windows().first()?;
+        Some(MaximizedColumnState {
+            original_width: restore.original_width,
+            width_fraction_cache: restore.width_fraction_cache.clone(),
+            sentinel_window,
+        })
     }
 
-    /// Restore a captured maximized column if the row has no other maximization.
+    /// Restore a captured maximized column state onto the column containing its sentinel window.
     pub fn restore_maximized_column(&mut self, state: MaximizedColumnState, width: i32) -> bool {
-        if self.maximized_column.is_some() {
-            return false;
-        }
         let Some(column) = self
             .columns
             .iter_mut()
@@ -133,7 +129,10 @@ impl WorkspaceRow {
             return false;
         };
         column.set_width(width);
-        self.maximized_column = Some(state);
+        column.maximized_restore = Some(MaximizedColumnRestore {
+            original_width: state.original_width,
+            width_fraction_cache: state.width_fraction_cache,
+        });
         true
     }
 
@@ -190,22 +189,5 @@ impl WorkspaceRow {
             }
         }
         None
-    }
-
-    /// Update or clear `maximized_column` after `removed_wid` has been removed from `col_idx`.
-    pub(crate) fn on_window_removed_from_column(&mut self, col_idx: usize, removed_wid: WindowId) {
-        if let Some(state) = self
-            .maximized_column
-            .as_mut()
-            .filter(|m| m.sentinel_window == removed_wid)
-        {
-            if let Some(&next_sentinel) =
-                self.columns.get(col_idx).and_then(|c| c.windows().first())
-            {
-                state.sentinel_window = next_sentinel;
-            } else {
-                self.maximized_column = None;
-            }
-        }
     }
 }

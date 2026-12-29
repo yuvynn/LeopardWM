@@ -190,6 +190,10 @@ swipe_left = "focus_left"
 swipe_right = "focus_right"
 swipe_up = "focus_up"
 swipe_down = "focus_down"
+# Secondary modifier + scroll wheel (default: Win+Shift for horizontal focus)
+# secondary_scroll_modifier = "Win+Shift"
+# secondary_scroll_up = "focus_left"
+# secondary_scroll_down = "focus_right"
 # Startup-only bounded diagnostic capture, in seconds. 0 = off (default).
 # Max 120. Requires `lwm stop` then `lwm run`; `lwm reload` does not start a capture.
 # Writes %LOCALAPPDATA%\leopardwm\logs\leopardwm-gesture-capture.log and replaces any prior report.
@@ -203,7 +207,8 @@ opacity = 128
 
 [animation]
 # Animation timing. Durations in milliseconds; 0 = snap instantly.
-# easing accepts "linear" | "ease_in" | "ease_out" | "ease_in_out".
+# easing accepts "linear" | "ease_in" | "ease_out" | "ease_in_out" | "spring".
+# Pond (Niri) preset: layout=320, workspace_switch=300, scroll=280, overview=280, easing="spring".
 layout_duration_ms = 150            # column move / resize / tab changes
 workspace_switch_duration_ms = 200  # switching workspaces
 scroll_duration_ms = 200            # scrolling a column into view

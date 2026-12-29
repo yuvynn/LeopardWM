@@ -372,6 +372,7 @@ presetDoc.getElementById('workspace-names-card').hasChildNodes = () => true;
 reloadedPresets.ctx.setCb = () => {};
 reloadedPresets.ctx.renderFailedHotkeys = () => {};
 reloadedPresets.ctx.updateScrollLabels = () => {};
+reloadedPresets.ctx.syncAnimationPreset = () => {};
 reloadedPresets.ctx.applyReloadConfig({
   layout: { width_presets: [1.25, 1.5], height_presets: [], default_width_preset: 2 },
   appearance: {}, behavior: {}, gestures: {}, snap_hints: {}
@@ -533,6 +534,7 @@ dragSettings.ctx.addPresetRow = () => {};
 dragSettings.ctx.refreshDefaultWidthPresetOptions = () => {};
 dragSettings.ctx.renderFailedHotkeys = () => {};
 dragSettings.ctx.updateScrollLabels = () => {};
+dragSettings.ctx.syncAnimationPreset = () => {};
 dragSettings.ctx.init({ layout: { width_presets: [], height_presets: [] }, appearance: {},
   behavior: { plain_drag_action: 'reorder' }, gestures: {}, snap_hints: {} });
 dragSettings.ctx.autoSave(0);

@@ -1339,6 +1339,18 @@ pub struct GestureConfig {
     #[serde(default = "default_scroll_down")]
     pub scroll_down: String,
 
+    /// Modifier chord for secondary scroll wheel navigation (default: "Win+Shift"; "none" to disable).
+    #[serde(default = "default_secondary_scroll_modifier")]
+    pub secondary_scroll_modifier: String,
+
+    /// Command for secondary modifier+scroll up (default: "focus_left").
+    #[serde(default = "default_secondary_scroll_up")]
+    pub secondary_scroll_up: String,
+
+    /// Command for secondary modifier+scroll down (default: "focus_right").
+    #[serde(default = "default_secondary_scroll_down")]
+    pub secondary_scroll_down: String,
+
     /// Startup-only bounded diagnostic capture duration in seconds.
     /// `0` disables capture (default). Clamped to [`MAX_DIAGNOSTIC_CAPTURE_SECS`].
     /// Reload does not start or stop a capture; restart with `lwm stop` then `lwm run`.
@@ -1374,6 +1386,18 @@ fn default_scroll_down() -> String {
     "focus_prev".to_string()
 }
 
+fn default_secondary_scroll_modifier() -> String {
+    "Win+Shift".to_string()
+}
+
+fn default_secondary_scroll_up() -> String {
+    "focus_left".to_string()
+}
+
+fn default_secondary_scroll_down() -> String {
+    "focus_right".to_string()
+}
+
 fn default_scroll_modifier() -> String {
     "Ctrl+Alt".to_string()
 }
@@ -1407,6 +1431,9 @@ impl Default for GestureConfig {
             swipe_down: default_swipe_down(),
             scroll_up: default_scroll_up(),
             scroll_down: default_scroll_down(),
+            secondary_scroll_modifier: default_secondary_scroll_modifier(),
+            secondary_scroll_up: default_secondary_scroll_up(),
+            secondary_scroll_down: default_secondary_scroll_down(),
             diagnostic_capture_secs: 0,
         }
     }

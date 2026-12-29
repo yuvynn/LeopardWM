@@ -755,8 +755,24 @@ pub(crate) fn clear_frame_refresh_at_target(
 pub fn apply_placements(
     placements: &[WindowPlacement],
     config: &PlatformConfig,
+    cache: Option<&mut PlacementCache>,
+    post_animation_landing: bool,
+) -> Result<ApplyPlacementsResult, Win32Error> {
+    apply_placements_with_compositor_nudge(
+        placements,
+        config,
+        cache,
+        post_animation_landing,
+        post_animation_landing,
+    )
+}
+
+pub fn apply_placements_with_compositor_nudge(
+    placements: &[WindowPlacement],
+    config: &PlatformConfig,
     mut cache: Option<&mut PlacementCache>,
     post_animation_landing: bool,
+    sticky_compositor_nudge: bool,
 ) -> Result<ApplyPlacementsResult, Win32Error> {
     if let Some(cache) = cache.as_deref_mut() {
         if !cache.frame_prepared {
@@ -772,6 +788,7 @@ pub fn apply_placements(
         config,
         &mut cache,
         post_animation_landing,
+        sticky_compositor_nudge,
         true,
         true,
         &no_inert,
@@ -800,6 +817,7 @@ pub fn apply_animation_placements(
         config,
         &mut cache_opt,
         false,
+        false,
         true,
         true,
         inert_entrants,
@@ -820,6 +838,7 @@ pub fn apply_display_change_placements(
         placements,
         config,
         &mut None,
+        post_animation_landing,
         post_animation_landing,
         true,
         false,
@@ -842,6 +861,7 @@ fn apply_placements_inner(
     config: &PlatformConfig,
     cache: &mut Option<&mut PlacementCache>,
     post_animation_landing: bool,
+    sticky_compositor_nudge: bool,
     allow_landing_measurement_retry: bool,
     allow_offscreen_pin: bool,
     inert_entrants: &HashSet<WindowId>,
@@ -1003,6 +1023,7 @@ fn apply_placements_inner(
             config,
             cache,
             post_animation_landing,
+            sticky_compositor_nudge,
             false,
             allow_offscreen_pin,
             inert_entrants,
@@ -1101,8 +1122,11 @@ fn apply_placements_inner(
                 h: e.h,
             })
             .collect();
-        let nudge_rejected =
-            nudge_sticky_compositor_windows(&nudge_targets, &retry_state.pre_move_windows);
+        let nudge_rejected = if sticky_compositor_nudge {
+            nudge_sticky_compositor_windows(&nudge_targets, &retry_state.pre_move_windows)
+        } else {
+            HashSet::new()
+        };
         surface_child::reseat_offset_surface_children(surface_reseat_parents(
             &landed,
             &retry_state.pre_move_windows,
@@ -1488,6 +1512,22 @@ fn can_pin_existing_offscreen_position(
     {
         return false;
     }
+    let target_clearance_rect = if placement.rect.width > 0 && placement.rect.height > 0 {
+        placement.rect
+    } else {
+        target_frame_rect
+    };
+    if monitor_rects
+        .iter()
+        .any(|monitor| target_clearance_rect.intersects(monitor))
+    {
+        return false;
+    }
+    if min_distance_to_monitors(&target_clearance_rect, monitor_rects)
+        < min_distance_to_monitors(&clearance_rect, monitor_rects)
+    {
+        return false;
+    }
     let async_guard = lock_async_positions();
     let submission = async_guard
         .as_ref()
@@ -1503,6 +1543,39 @@ fn can_pin_existing_offscreen_position(
         }
         (false, Some(_)) => false,
     }
+}
+
+fn min_distance_to_monitors(rect: &Rect, monitor_rects: &[Rect]) -> i32 {
+    let rx0 = i64::from(rect.x);
+    let rx1 = rx0 + i64::from(rect.width.max(0));
+    let ry0 = i64::from(rect.y);
+    let ry1 = ry0 + i64::from(rect.height.max(0));
+    monitor_rects
+        .iter()
+        .map(|monitor| {
+            let mx0 = i64::from(monitor.x);
+            let mx1 = mx0 + i64::from(monitor.width.max(0));
+            let my0 = i64::from(monitor.y);
+            let my1 = my0 + i64::from(monitor.height.max(0));
+            let dx = if rx1 <= mx0 {
+                mx0 - rx1
+            } else if rx0 >= mx1 {
+                rx0 - mx1
+            } else {
+                0
+            };
+            let dy = if ry1 <= my0 {
+                my0 - ry1
+            } else if ry0 >= my1 {
+                ry0 - my1
+            } else {
+                0
+            };
+            dx.max(dy)
+        })
+        .min()
+        .unwrap_or(0)
+        .clamp(0, i64::from(i32::MAX)) as i32
 }
 
 /// Resolve a position-only placement without exposing extra app-owned width
@@ -8152,6 +8225,87 @@ pub(crate) mod tests {
         // Clearing the animation cache still forgets the pinned off-screen record.
         cache.clear();
         assert_eq!(offscreen_placement_matches(window.id), None);
+    }
+
+    #[test]
+    fn pinned_offscreen_column_unpins_when_approaching_monitor_or_bar_zone() {
+        let _owner_sweep = OWNER_SWEEP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serialize = GENERATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(crate::recover_poisoned_mutex);
+        let _cloak = lock_cloak_set_tests();
+        let _ops = crate::window_ops::isolate_current_thread();
+
+        let window = HiddenPopup::new(-10000, -10000, 400, 180);
+        let _cleanup = ClearPlacementOnDrop(window.id);
+        let _membership = CloakMembershipGuard::claim(window.id);
+        let _insets = ForgetGlobalInsetsOnDrop(window.id);
+        let owner = Rect::new(0, 0, 1000, 720);
+        let config = PlatformConfig {
+            monitor_rects: vec![owner],
+        };
+
+        let far_left = Rect::new(-1400, 8, 400, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                far_left,
+                Visibility::OffScreenLeft,
+            )],
+            &config,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), far_left);
+
+        // Moving even further away stays pinned.
+        let mut cache = PlacementCache::new();
+        let farther_left = Rect::new(-1800, 8, 400, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                farther_left,
+                Visibility::OffScreenLeft,
+            )],
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), far_left);
+
+        // Moving closer toward the monitor must unpin so entering windows stay staged.
+        let closer_left = Rect::new(-600, 8, 400, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                closer_left,
+                Visibility::OffScreenLeft,
+            )],
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), closer_left);
+
+        // Overlapping the monitor (e.g. behind a left work-area sidebar) must also unpin.
+        let behind_bar = Rect::new(-300, 8, 400, 180);
+        apply_placements(
+            &[offscreen_placement(
+                window.id,
+                behind_bar,
+                Visibility::OffScreenLeft,
+            )],
+            &config,
+            Some(&mut cache),
+            false,
+        )
+        .unwrap();
+        assert_eq!(window.rect(), behind_bar);
     }
 
     #[test]

@@ -1698,6 +1698,9 @@ async fn setup_gestures(
         retry_install: true,
     };
     leopardwm_platform_win32::set_scroll_modifier(&config.hotkeys.scroll_modifier);
+    leopardwm_platform_win32::set_secondary_scroll_modifier(
+        &config.gestures.secondary_scroll_modifier,
+    );
     leopardwm_platform_win32::set_wheel_swipes(config.gestures.wheel_swipes);
     if !config.gestures.enabled {
         info!("Gesture detection disabled by config (gestures.enabled = false)");
@@ -2372,6 +2375,8 @@ async fn handle_gesture_event(ctx: &mut EventLoopCtx<'_>, gesture_event: Gesture
         GestureEvent::SwipeDown => &gesture_config.swipe_down,
         GestureEvent::ScrollUp => &gesture_config.scroll_up,
         GestureEvent::ScrollDown => &gesture_config.scroll_down,
+        GestureEvent::SecondaryScrollUp => &gesture_config.secondary_scroll_up,
+        GestureEvent::SecondaryScrollDown => &gesture_config.secondary_scroll_down,
     };
 
     match diagnose_gesture_dispatch(gesture_event, cmd_str) {
@@ -2428,6 +2433,16 @@ mod gesture_dispatch_tests {
         assert!(matches!(
             classify_gesture_command(&config.gestures.scroll_down),
             GestureCommand::Known(IpcCommand::NudgeRight)
+        ));
+        let default_cfg = config::Config::default();
+        assert_eq!(default_cfg.gestures.secondary_scroll_modifier, "Win+Shift");
+        assert!(matches!(
+            classify_gesture_command(&default_cfg.gestures.secondary_scroll_up),
+            GestureCommand::Known(IpcCommand::FocusLeft)
+        ));
+        assert!(matches!(
+            classify_gesture_command(&default_cfg.gestures.secondary_scroll_down),
+            GestureCommand::Known(IpcCommand::FocusRight)
         ));
     }
 
@@ -3615,54 +3630,14 @@ fn kick_animation_locked(
     if !state.is_animating() || *animation_active {
         return;
     }
-    if state.should_pace_first_scroll_frame() {
-        state.animation_pace_counter = state.animation_pace_counter.saturating_add(1);
-        let generation = state.animation_pace_counter;
-        if animation_worker.send_pace_first_frame(generation).is_ok() {
-            state.pending_animation_pace = Some(generation);
-            *animation_active = true;
-            *last_frame_instant = Some(std::time::Instant::now());
-            return;
-        }
-    }
-    state.pending_animation_pace = None;
-    state.tick_animations(0);
+    let first_frame_ms = animation_worker::compositor_frame_interval_ms();
+    state.tick_fresh_scroll_animations(first_frame_ms);
     if let Ok(true) = state.send_animation_frame(animation_worker) {
         *animation_active = true;
         *last_frame_instant = Some(std::time::Instant::now());
+    } else if !state.is_animating() {
+        let _ = state.apply_layout();
     }
-}
-
-async fn handle_animation_pace_ready(ctx: &mut EventLoopCtx<'_>, generation: u64) {
-    {
-        let mut state = ctx.state.lock().await;
-        if state.pending_animation_pace != Some(generation) {
-            return;
-        }
-        state.pending_animation_pace = None;
-        if state.paused
-            || state
-                .apply_worker_cancelled
-                .load(std::sync::atomic::Ordering::SeqCst)
-            || state.animation_inflight_request_id.is_some()
-            || !state.is_animating()
-        {
-            *ctx.animation_active = state.animation_inflight_request_id.is_some();
-            if !*ctx.animation_active {
-                *ctx.last_frame_instant = None;
-            }
-            return;
-        }
-    }
-    // Use real compositor-paced elapsed time (at least 1ms so sub-millisecond
-    // vsync alignment still advances past t = 0.0 without skipping frames on
-    // high-refresh displays).
-    let delta_ms = ctx
-        .last_frame_instant
-        .map(|t| t.elapsed().as_millis().clamp(1, 100) as u64)
-        .unwrap_or(1);
-    *ctx.last_frame_instant = Some(std::time::Instant::now());
-    advance_and_dispatch_animation_frame(ctx, delta_ms).await;
 }
 
 async fn handle_animation_frame_applied(
@@ -3768,6 +3743,9 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
             // visible 1 px wobble on every Chromium / Firefox
             // window every time the layout is re-applied.
             state.post_animation_nudge_pending = true;
+            state.sticky_compositor_nudge_pending =
+                std::mem::take(&mut state.animation_requires_compositor_nudge)
+                    || state.config.layout.fit_unfocused;
             let landing_suppress_focus_resync = state.pending_suppress_landing_focus_resync;
             state.with_icon_refresh_scope(|state| {
                 let landing_ok = matches!(
@@ -4532,9 +4510,6 @@ async fn main() -> Result<()> {
             }
             DaemonEvent::AnimationFrameApplied(frame_result) => {
                 handle_animation_frame_applied(&mut ctx, frame_result).await
-            }
-            DaemonEvent::AnimationPaceReady { generation } => {
-                handle_animation_pace_ready(&mut ctx, generation).await
             }
             DaemonEvent::CrossfadeTargetDropped { epoch, window_id } => state
                 .lock()

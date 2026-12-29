@@ -78,9 +78,6 @@ impl FrameResult {
 enum WorkerCommand {
     /// Apply a frame of animation.
     Frame(FrameRequest),
-    /// Wait one compositor vsync (`DwmFlush`) without applying any placements so
-    /// a fresh scroll animation can advance by real measured elapsed time.
-    PaceFirstFrame { generation: u64 },
     /// Worker owns the thumbnails until the fade completes or is preempted.
     /// Drop unregisters them before `CrossfadeComplete` releases the daemon barrier.
     Crossfade {
@@ -263,14 +260,6 @@ impl AnimationWorkerHandle {
             .map_err(|_| "Animation worker thread has exited".to_string())
     }
 
-    /// Wait one compositor vsync on the worker before dispatching the first
-    /// moving frame of a fresh scroll animation.
-    pub fn send_pace_first_frame(&self, generation: u64) -> Result<(), String> {
-        self.command_tx
-            .send(WorkerCommand::PaceFirstFrame { generation })
-            .map_err(|_| "Animation worker thread has exited".to_string())
-    }
-
     #[cfg(test)]
     pub(crate) fn block_for_test(&self) -> std_mpsc::Sender<()> {
         let (release_tx, release_rx) = std_mpsc::channel();
@@ -435,18 +424,6 @@ fn worker_loop(
             WorkerCommand::DropCrossfadeTarget { .. } => {
                 // No fade in flight at the outer-loop level. Discard.
                 continue;
-            }
-            WorkerCommand::PaceFirstFrame { generation } => {
-                if !apply_worker_cancelled.load(Ordering::SeqCst) {
-                    dwm_flush_or_fallback();
-                }
-                if event_tx
-                    .blocking_send(super::DaemonEvent::AnimationPaceReady { generation })
-                    .is_err()
-                {
-                    debug!("Animation worker: event channel closed, exiting");
-                    break;
-                }
             }
             WorkerCommand::Frame(request) => {
                 let frame_start = Instant::now();
@@ -669,6 +646,28 @@ fn run_crossfade(
         debug!("Animation worker: crossfade epoch {} aborted", epoch);
     }
     let _ = event_tx.blocking_send(super::DaemonEvent::CrossfadeComplete { epoch });
+}
+
+/// Return the active DWM compositor refresh interval in milliseconds (clamped
+/// to `1..=16`), falling back to 16ms when DWM timing is unavailable.
+pub(crate) fn compositor_frame_interval_ms() -> u64 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+
+    let mut info = DWM_TIMING_INFO {
+        cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.is_ok()
+        && info.rateRefresh.uiNumerator > 0
+        && info.rateRefresh.uiDenominator > 0
+    {
+        let ms = (1000.0 * f64::from(info.rateRefresh.uiDenominator)
+            / f64::from(info.rateRefresh.uiNumerator))
+        .round() as u64;
+        return ms.clamp(1, 16);
+    }
+    16
 }
 
 /// Call DwmFlush to wait for the next compositor vsync.

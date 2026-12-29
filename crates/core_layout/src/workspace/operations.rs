@@ -360,13 +360,13 @@ impl Workspace {
         }
         let fr = self.focused_row;
         let foc = self.rows[fr].focused_column;
-        let restored = self.restore_maximized_column_in_row(fr, Some(foc));
-        let mut changed = restored;
+        let mut changed = false;
         if let Some(column) = self.rows[fr].columns.get(foc) {
             let prev_width = column.width();
             let eff_w = self.effective_column_width(column);
             let new_width = eff_w.saturating_add(delta);
             let column = &mut self.rows[fr].columns[foc];
+            column.maximized_restore = None;
             column.set_width(new_width);
             if column.width() != prev_width {
                 changed = true;
@@ -507,13 +507,6 @@ impl Workspace {
         }
         let removed_focused = row.focused_column == index;
         let col = row.columns.remove(index);
-        if row
-            .maximized_column
-            .as_ref()
-            .is_some_and(|m| col.contains(m.sentinel_window))
-        {
-            row.maximized_column = None;
-        }
         for wid in col.windows() {
             self.minimized_windows.remove(wid);
             if self.fullscreen_window == Some(*wid) {
@@ -563,14 +556,9 @@ impl Workspace {
         let Some(column) = row.columns.get_mut(index) else {
             return;
         };
-        if row
-            .maximized_column
-            .as_ref()
-            .is_some_and(|state| column.contains(state.sentinel_window))
-        {
-            let state = row.maximized_column.take().unwrap();
-            column.set_width(state.original_width);
-            column.width_fraction_cache = state.width_fraction_cache;
+        if let Some(restore) = column.maximized_restore.take() {
+            column.set_width(restore.original_width);
+            column.width_fraction_cache = restore.width_fraction_cache;
         }
     }
 
@@ -635,7 +623,6 @@ impl Workspace {
         else {
             return false;
         };
-        row.on_window_removed_from_column(source_col, wid);
         if row.columns[source_col].is_empty() {
             row.columns.remove(source_col);
         }
@@ -665,7 +652,6 @@ impl Workspace {
         else {
             return false;
         };
-        row.on_window_removed_from_column(source_col, wid);
         if row.columns[source_col].is_empty() {
             row.columns.remove(source_col);
             target_idx -= 1;
@@ -685,11 +671,9 @@ impl Workspace {
             return false;
         }
         let source_col = row.focused_column;
-        let (width, cache) = match &row.maximized_column {
-            Some(state) if row.columns[source_col].contains(state.sentinel_window) => {
-                (state.original_width, state.width_fraction_cache.clone())
-            }
-            _ => (
+        let (width, cache) = match &row.columns[source_col].maximized_restore {
+            Some(restore) => (restore.original_width, restore.width_fraction_cache.clone()),
+            None => (
                 row.columns[source_col].width(),
                 row.columns[source_col].width_fraction_cache.clone(),
             ),
@@ -698,7 +682,6 @@ impl Workspace {
         else {
             return false;
         };
-        row.on_window_removed_from_column(source_col, wid);
         let old_len = row.columns[source_col].len();
         if row.focused_window_in_column >= old_len {
             row.focused_window_in_column = old_len.saturating_sub(1);
@@ -718,11 +701,9 @@ impl Workspace {
             return false;
         }
         let source_col = row.focused_column;
-        let (width, cache) = match &row.maximized_column {
-            Some(state) if row.columns[source_col].contains(state.sentinel_window) => {
-                (state.original_width, state.width_fraction_cache.clone())
-            }
-            _ => (
+        let (width, cache) = match &row.columns[source_col].maximized_restore {
+            Some(restore) => (restore.original_width, restore.width_fraction_cache.clone()),
+            None => (
                 row.columns[source_col].width(),
                 row.columns[source_col].width_fraction_cache.clone(),
             ),
@@ -731,7 +712,6 @@ impl Workspace {
         else {
             return false;
         };
-        row.on_window_removed_from_column(source_col, wid);
         let old_len = row.columns[source_col].len();
         if row.focused_window_in_column >= old_len {
             row.focused_window_in_column = old_len.saturating_sub(1);
@@ -783,7 +763,6 @@ impl Workspace {
         let Some(wid) = row.columns[source].remove_at_index(window_index) else {
             return false;
         };
-        row.on_window_removed_from_column(source, wid);
         if row.columns[source].is_empty() {
             row.columns.remove(source);
             if source < row.focused_column {
@@ -1157,6 +1136,16 @@ impl Workspace {
         easing: Option<Easing>,
     ) {
         let start = self.effective_scroll_offset_for_row(row_idx);
+        let duration = duration_ms.unwrap_or(self.scroll_duration_ms);
+        let ease = easing.unwrap_or(self.scroll_easing);
+        let prev_velocity = if ease == Easing::Spring {
+            self.rows
+                .get(row_idx)
+                .and_then(|row| row.active_animation.as_ref())
+                .map_or(0.0, |anim| anim.current_velocity_per_sec())
+        } else {
+            0.0
+        };
         let Some(row) = self.rows.get_mut(row_idx) else {
             return;
         };
@@ -1168,16 +1157,38 @@ impl Workspace {
         if (current_target - target).abs() >= 0.5 {
             row.edge_alignment = None;
         }
-        if (start - target).abs() < 0.5 {
+        if (start - target).abs() < 0.5 && prev_velocity.abs() < 1.0 {
             row.scroll_offset = target;
             row.active_animation = None;
             return;
         }
 
-        let duration = duration_ms.unwrap_or(self.scroll_duration_ms);
-        let ease = easing.unwrap_or(self.scroll_easing);
+        row.active_animation = Some(ScrollAnimation::with_velocity(
+            start,
+            target,
+            duration,
+            ease,
+            prev_velocity,
+        ));
+    }
 
-        row.active_animation = Some(ScrollAnimation::new(start, target, duration, ease));
+    /// Advance only fresh scroll animations (`elapsed_ms == 0`) by `delta_ms`.
+    /// Returns true if any fresh animation finished and snapped to its target.
+    pub fn tick_fresh_scroll_animations(&mut self, delta_ms: u64) -> bool {
+        let mut any_settled = false;
+        for row in &mut self.rows {
+            if !row.has_fresh_scroll_animation() {
+                continue;
+            }
+            if let Some(anim) = &mut row.active_animation {
+                if !anim.tick(delta_ms) {
+                    row.scroll_offset = anim.target();
+                    row.active_animation = None;
+                    any_settled = true;
+                }
+            }
+        }
+        any_settled
     }
 
     /// Advance active animations across all rows by delta time in ms.

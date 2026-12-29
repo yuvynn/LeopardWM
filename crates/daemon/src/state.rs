@@ -634,8 +634,6 @@ pub(crate) struct AppState {
     pub(crate) inflight_request_id: Option<u64>,
     /// The one physical request that can still produce an asynchronous animation completion.
     pub(crate) animation_inflight_request_id: Option<u64>,
-    pub(crate) animation_pace_counter: u64,
-    pub(crate) pending_animation_pace: Option<u64>,
     pub(crate) pending_physical_request_id: u64,
     pub(crate) pending_physical_invalidation_id: u64,
     pub(crate) last_applied_physical_invalidation: u64,
@@ -774,6 +772,8 @@ pub(crate) struct AppState {
     /// an async-frame burst, so nudging them just produces a visible 1 px
     /// resize on every Chromium / Firefox / Cascadia window with no benefit.
     pub(crate) post_animation_nudge_pending: bool,
+    pub(crate) animation_requires_compositor_nudge: bool,
+    pub(crate) sticky_compositor_nudge_pending: bool,
     /// Set when toggle-ignore aborts in-flight placement and must not start a
     /// concurrent apply. `try_consume_idle_layout_reapply` applies once both
     /// apply workers and the animation worker are idle. The event loop arms a
@@ -1208,8 +1208,6 @@ impl AppState {
             physical_invalidation_id: Arc::new(AtomicU64::new(0)),
             inflight_request_id: None,
             animation_inflight_request_id: None,
-            animation_pace_counter: 0,
-            pending_animation_pace: None,
             pending_physical_request_id: 0,
             pending_physical_invalidation_id: 0,
             last_applied_physical_invalidation: 0,
@@ -1260,6 +1258,8 @@ impl AppState {
             crossfade_epoch_counter: 0,
             animation_worker_control: None,
             post_animation_nudge_pending: false,
+            animation_requires_compositor_nudge: false,
+            sticky_compositor_nudge_pending: false,
             pending_idle_layout_reapply: false,
             idle_layout_reapply_failures: 0,
             #[cfg(test)]

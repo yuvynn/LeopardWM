@@ -26,6 +26,8 @@ pub struct Column {
     pub(crate) mode: ColumnMode,
     #[serde(skip)]
     pub(crate) width_fraction_cache: Option<WidthFractionCache>,
+    #[serde(skip)]
+    pub(crate) maximized_restore: Option<MaximizedColumnRestore>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +36,12 @@ pub(crate) struct WidthFractionCache {
     pub width: i32,
     pub base: i32,
     pub gap: i32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MaximizedColumnRestore {
+    pub original_width: i32,
+    pub width_fraction_cache: Option<WidthFractionCache>,
 }
 
 impl PartialEq for Column {
@@ -54,6 +62,7 @@ impl Column {
             height_weights: vec![1.0],
             mode: ColumnMode::Vertical,
             width_fraction_cache: None,
+            maximized_restore: None,
         }
     }
 
@@ -65,6 +74,7 @@ impl Column {
             height_weights: Vec::new(),
             mode: ColumnMode::Vertical,
             width_fraction_cache: None,
+            maximized_restore: None,
         }
     }
 

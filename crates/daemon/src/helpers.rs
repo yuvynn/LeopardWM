@@ -201,6 +201,9 @@ impl AppState {
             &self.config.behavior.focus_lock_modifier,
         );
         leopardwm_platform_win32::set_scroll_modifier(&self.config.hotkeys.scroll_modifier);
+        leopardwm_platform_win32::set_secondary_scroll_modifier(
+            &self.config.gestures.secondary_scroll_modifier,
+        );
         leopardwm_platform_win32::set_wheel_swipes(self.config.gestures.wheel_swipes);
 
         self.refresh_high_contrast();
