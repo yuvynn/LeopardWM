@@ -18,7 +18,7 @@ mod recovery;
 
 #[cfg(test)]
 #[path = "config_schema.rs"]
-mod config_schema;
+pub(crate) mod config_schema;
 
 /// Executables whose windows should never be tiled (system dialogs, security prompts, etc.).
 /// These are appended as built-in Ignore rules after user-defined rules.
@@ -86,15 +86,64 @@ impl Default for GlazewmCompatConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct OverviewConfig {
-    /// How overview cards render their body.
+    /// How the overview arranges workspaces.
+    pub layout: OverviewLayout,
+    /// How overview cards render their body. Grid layout only.
     pub render: OverviewRender,
-    /// Background tint opacity (0–255); omitted preserves the mode's default.
+    /// Background tint opacity (0–255); omitted preserves the grid mode's
+    /// default or the strip's opaque background. In strip layout, 0 adds no
+    /// background tint, the area outside the current view stays dimmed with
+    /// `backdrop_color`, and previews stay opaque.
     pub background_opacity: Option<u8>,
+    /// Show the overview on every connected monitor simultaneously instead of
+    /// only the focused monitor. Grid layout only.
+    pub all_monitors: bool,
+    /// Size of a workspace relative to the work area (0.1–0.75). Strip layout
+    /// only.
+    pub zoom: f64,
+    /// Color around and between the workspaces as 6 hex digits without `#`.
+    /// Strip layout only.
+    pub backdrop_color: String,
+}
+
+const DEFAULT_OVERVIEW_ZOOM: f64 = 0.5;
+const MIN_OVERVIEW_ZOOM: f64 = 0.1;
+const MAX_OVERVIEW_ZOOM: f64 = 0.75;
+
+fn default_overview_backdrop_color() -> String {
+    "262626".to_string()
+}
+
+impl Default for OverviewConfig {
+    fn default() -> Self {
+        Self {
+            layout: OverviewLayout::default(),
+            render: OverviewRender::default(),
+            background_opacity: None,
+            all_monitors: false,
+            zoom: DEFAULT_OVERVIEW_ZOOM,
+            backdrop_color: default_overview_backdrop_color(),
+        }
+    }
+}
+
+/// How the overview arranges workspaces: a map of scaled-down rows, or the
+/// desktop itself zoomed out.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewLayout {
+    /// One row of cards per workspace, each scaled to show all its columns.
+    #[default]
+    Grid,
+    /// Workspaces stacked vertically at one zoom, each at its own scroll
+    /// position.
+    Strip,
 }
 
 /// How overview cards render their body: live DWM thumbnails of the
@@ -141,6 +190,16 @@ impl WorkspacesConfig {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
     }
+
+    /// Resolve the display label for a 0-based workspace index:
+    /// `"N name"` when named, or `"N"` when unnamed.
+    pub fn label_for(&self, index_0based: usize) -> String {
+        let number = index_0based + 1;
+        match self.name_for(index_0based) {
+            Some(name) => format!("{number} {name}"),
+            None => number.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +207,12 @@ impl WorkspacesConfig {
 #[cfg_attr(test, schemars(deny_unknown_fields))]
 #[serde(default)]
 pub struct LayoutConfig {
+    /// Automatically fit up to three columns; additional columns scroll.
+    #[serde(default)]
+    pub auto_column_width: bool,
+    /// Width fractions for one, two, and three or more active columns.
+    #[serde(default = "default_auto_column_widths")]
+    pub auto_column_widths: [f64; 3],
     /// Gap between columns in pixels.
     #[serde(default = "default_gap")]
     pub gap: i32,
@@ -528,6 +593,10 @@ fn default_width_preset() -> usize {
     1
 }
 
+fn default_auto_column_widths() -> [f64; 3] {
+    [1.0, 0.5, 1.0 / 3.0]
+}
+
 fn default_height_presets() -> Vec<f64> {
     vec![0.333, 0.5, 0.667]
 }
@@ -535,6 +604,8 @@ fn default_height_presets() -> Vec<f64> {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
+            auto_column_width: false,
+            auto_column_widths: default_auto_column_widths(),
             gap: default_gap(),
             outer_gap_left: default_outer_gap(),
             outer_gap_right: default_outer_gap(),
@@ -911,6 +982,13 @@ pub struct BehaviorConfig {
     #[serde(default)]
     pub plain_drag_action: DragAction,
 
+    /// Hold these keys (for example "Win" or "Alt+Shift") and drag with the
+    /// primary mouse button anywhere inside a window to move it, instead of
+    /// grabbing the title bar. Takes the hotkey modifier names, including
+    /// one-sided ones such as "RWin"; "Alt" means left Alt. "none" disables it.
+    #[serde(default = "default_drag_modifier")]
+    pub drag_modifier: String,
+
     /// Taskbar button visibility policy. Inactive workspaces hide all buttons
     /// unless ShowAll is selected. On the active workspace, HideOffscreen
     /// keeps buttons for visible, floating, and minimized windows.
@@ -925,9 +1003,10 @@ pub struct BehaviorConfig {
     #[serde(skip)]
     pub(crate) invalid_workspace_edge_wrap: Option<String>,
 
-    /// Warp the mouse cursor onto the focused window after a focus-navigation
-    /// command (focus left/right/up/down/next/prev/start/end and the monitor
-    /// focus/move commands). Off by default.
+    /// Warp the mouse cursor onto the focused window after focus-navigation
+    /// commands (focus left/right/up/down/next/prev/start/end and the monitor
+    /// focus/move commands) and tiled move commands (move column/window,
+    /// expel, and move to adjacent row). Off by default.
     #[serde(default = "default_false")]
     pub mouse_follows_focus: bool,
 
@@ -1035,6 +1114,7 @@ impl Default for BehaviorConfig {
             floating_above_tiled: false,
             new_window_placement: NewWindowPlacement::default(),
             plain_drag_action: DragAction::default(),
+            drag_modifier: default_drag_modifier(),
             taskbar_buttons: TaskbarButtons::default(),
             workspace_edge_wrap: WorkspaceEdgeWrap::Off,
             invalid_workspace_edge_wrap: None,
@@ -1136,6 +1216,27 @@ fn normalize_focus_lock_modifier(modifier: &str) -> Option<String> {
             .filter(|vk| leopardwm_platform_win32::fn_mod_bit(*vk).is_some())
             .map(|vk| format!("F{}", vk - 0x6f)),
     }
+}
+
+fn validate_drag_modifier(behavior: &mut BehaviorConfig, warnings: &mut Vec<ConfigWarning>) {
+    let drag_modifier = behavior.drag_modifier.trim();
+    let canonical = normalize_drag_modifier(drag_modifier);
+    behavior.drag_modifier = canonical.unwrap_or_else(|| {
+        warnings.push(ConfigWarning {
+            field: "behavior.drag_modifier".to_string(),
+            message: format!("Invalid drag_modifier '{drag_modifier}', reset to none"),
+        });
+        default_drag_modifier()
+    });
+}
+
+fn normalize_drag_modifier(modifier: &str) -> Option<String> {
+    Some(
+        match leopardwm_platform_win32::parse_drag_modifier_string(modifier)? {
+            Some(modifiers) => leopardwm_platform_win32::format_modifiers(modifiers),
+            None => default_drag_modifier(),
+        },
+    )
 }
 
 fn default_active_border_color() -> String {
@@ -1267,6 +1368,11 @@ pub struct WindowRule {
     /// stays tiled and follows as a column. Opens on the active workspace.
     #[serde(default)]
     pub sticky: bool,
+
+    /// Let the tiled window get smaller than the minimum size its app asks for.
+    /// Parts of some apps may be cut off. Any matching rule turns this on.
+    #[serde(default)]
+    pub ignore_min_size: bool,
 }
 
 /// Action to take for a matching window.
@@ -1448,6 +1554,10 @@ fn default_secondary_scroll_up() -> String {
 
 fn default_secondary_scroll_down() -> String {
     "focus_right".to_string()
+}
+
+fn default_drag_modifier() -> String {
+    "none".to_string()
 }
 
 fn default_scroll_modifier() -> String {
@@ -1669,6 +1779,8 @@ pub struct CompiledWindowRule {
     pub row: Option<usize>,
     /// Make the window sticky on open.
     pub sticky: bool,
+    /// Size the tiled window below its app's minimum.
+    pub ignore_min_size: bool,
 }
 
 fn matches_window_size(
@@ -1923,7 +2035,18 @@ impl Config {
             }
         }
 
+        for (index, width) in self.layout.auto_column_widths.iter_mut().enumerate() {
+            if !width.is_finite() || !(0.05..=1.0).contains(width) {
+                *width = default_auto_column_widths()[index];
+                warnings.push(ConfigWarning {
+                    field: format!("layout.auto_column_widths[{index}]"),
+                    message: "Width must be between 0.05 and 1.0; using default".to_string(),
+                });
+            }
+        }
+
         self.validate_layout_presets(&mut warnings);
+        self.validate_overview(&mut warnings);
 
         let modifier = self.behavior.focus_lock_modifier.trim();
         let canonical = normalize_focus_lock_modifier(modifier);
@@ -1935,6 +2058,7 @@ impl Config {
             default_focus_lock_modifier()
         });
         warnings.extend(focus_lock_hotkey_warning(&self.behavior, &self.hotkeys));
+        validate_drag_modifier(&mut self.behavior, &mut warnings);
 
         if self.behavior.focus_follows_mouse && self.behavior.focus_follows_mouse_delay_ms < 50 {
             warnings.push(ConfigWarning {
@@ -1988,6 +2112,51 @@ impl Config {
             }
         }
 
+        self.validate_tab_strip(&mut warnings);
+
+        if let Some(value) = self.behavior.invalid_workspace_edge_wrap.take() {
+            warnings.push(ConfigWarning {
+                field: "behavior.workspace_edge_wrap".to_string(),
+                message: format!("Invalid workspace_edge_wrap {value} (must be off/wrap/clamp or true/false), falling back to off"),
+            });
+        }
+
+        {
+            let normalized = self.behavior.log_level.to_lowercase();
+            let valid = matches!(
+                normalized.as_str(),
+                "trace" | "debug" | "info" | "warn" | "error"
+            );
+            if !valid {
+                warnings.push(ConfigWarning {
+                    field: "behavior.log_level".to_string(),
+                    message: format!(
+                        "Invalid log_level '{}' (must be trace/debug/info/warn/error), reset to default",
+                        self.behavior.log_level
+                    ),
+                });
+                self.behavior.log_level = default_log_level();
+            }
+        }
+
+        {
+            let requested = self.gestures.diagnostic_capture_secs;
+            let clamped = clamp_diagnostic_capture_secs(requested);
+            if clamped != requested {
+                warnings.push(ConfigWarning {
+                    field: "gestures.diagnostic_capture_secs".to_string(),
+                    message: format!(
+                        "gestures.diagnostic_capture_secs ({requested}) exceeds max, clamped to {clamped}"
+                    ),
+                });
+                self.gestures.diagnostic_capture_secs = clamped;
+            }
+        }
+
+        warnings
+    }
+
+    fn validate_tab_strip(&mut self, warnings: &mut Vec<ConfigWarning>) {
         // Invalid strip heights reset to the default so a typo cannot hide the
         // strip or make it consume the screen. Colors require six hex digits.
         for (field, value, default_fn) in [
@@ -2047,47 +2216,37 @@ impl Config {
             });
             self.appearance.tab_strip_height = default_tab_strip_height();
         }
+    }
 
-        if let Some(value) = self.behavior.invalid_workspace_edge_wrap.take() {
+    fn validate_overview(&mut self, warnings: &mut Vec<ConfigWarning>) {
+        let zoom = self.overview.zoom;
+        // `clamp` passes NaN through.
+        let valid_zoom = if zoom.is_nan() {
+            DEFAULT_OVERVIEW_ZOOM
+        } else {
+            zoom.clamp(MIN_OVERVIEW_ZOOM, MAX_OVERVIEW_ZOOM)
+        };
+        if zoom != valid_zoom {
             warnings.push(ConfigWarning {
-                field: "behavior.workspace_edge_wrap".to_string(),
-                message: format!("Invalid workspace_edge_wrap {value} (must be off/wrap/clamp or true/false), falling back to off"),
+                field: "overview.zoom".to_string(),
+                message: format!(
+                    "overview.zoom ({zoom}) must be between {MIN_OVERVIEW_ZOOM} and {MAX_OVERVIEW_ZOOM}, set to {valid_zoom}"
+                ),
             });
+            self.overview.zoom = valid_zoom;
         }
 
-        {
-            let normalized = self.behavior.log_level.to_lowercase();
-            let valid = matches!(
-                normalized.as_str(),
-                "trace" | "debug" | "info" | "warn" | "error"
-            );
-            if !valid {
-                warnings.push(ConfigWarning {
-                    field: "behavior.log_level".to_string(),
-                    message: format!(
-                        "Invalid log_level '{}' (must be trace/debug/info/warn/error), reset to default",
-                        self.behavior.log_level
-                    ),
-                });
-                self.behavior.log_level = default_log_level();
-            }
+        let color = &self.overview.backdrop_color;
+        if color.len() != 6 || !color.chars().all(|c| c.is_ascii_hexdigit()) {
+            warnings.push(ConfigWarning {
+                field: "overview.backdrop_color".to_string(),
+                message: format!(
+                    "Invalid hex color '{}' (must be 6 hex chars, e.g. \"262626\"), reset to default",
+                    color
+                ),
+            });
+            self.overview.backdrop_color = default_overview_backdrop_color();
         }
-
-        {
-            let requested = self.gestures.diagnostic_capture_secs;
-            let clamped = clamp_diagnostic_capture_secs(requested);
-            if clamped != requested {
-                warnings.push(ConfigWarning {
-                    field: "gestures.diagnostic_capture_secs".to_string(),
-                    message: format!(
-                        "gestures.diagnostic_capture_secs ({requested}) exceeds max, clamped to {clamped}"
-                    ),
-                });
-                self.gestures.diagnostic_capture_secs = clamped;
-            }
-        }
-
-        warnings
     }
 
     fn validate_layout_presets(&mut self, warnings: &mut Vec<ConfigWarning>) {
@@ -2320,6 +2479,7 @@ impl Config {
                 open_in_column,
                 row,
                 sticky: rule.sticky,
+                ignore_min_size: rule.ignore_min_size,
             });
         }
 
@@ -2360,6 +2520,7 @@ impl Config {
                 open_in_column: None,
                 row: None,
                 sticky: false,
+                ignore_min_size: false,
             });
         }
 
@@ -3027,6 +3188,48 @@ mod tests {
             let serialized = toml::to_string(&config).unwrap();
             let reloaded: Config = toml::from_str(&serialized).unwrap();
             assert_eq!(reloaded.behavior.plain_drag_action, action);
+        }
+    }
+
+    #[test]
+    fn drag_modifier_defaults_and_validates() {
+        let omitted: Config = toml::from_str("[behavior]").unwrap();
+        assert_eq!(omitted.behavior.drag_modifier, "none");
+
+        for (input, expected) in [
+            ("", "none"),
+            ("none", "none"),
+            ("NONE", "none"),
+            ("win", "Win"),
+            ("super", "Win"),
+            ("alt", "Alt"),
+            ("shift + alt", "Alt+Shift"),
+            ("Ctrl+Alt", "Ctrl+Alt"),
+            ("win+ctrl", "Ctrl+Win"),
+            ("meta", "Win"),
+            ("LAlt", "Alt"),
+            ("ralt+lctrl", "LCtrl+RAlt"),
+            ("rwin+rshift", "RShift+RWin"),
+        ] {
+            let mut config: Config =
+                toml::from_str(&format!("[behavior]\ndrag_modifier = \"{input}\"")).unwrap();
+            let warnings = config.validate();
+            assert!(
+                !warnings.iter().any(|w| w.field == "behavior.drag_modifier"),
+                "unexpected warning for {input:?}: {warnings:?}"
+            );
+            assert_eq!(config.behavior.drag_modifier, expected, "{input:?}");
+        }
+
+        for invalid in ["banana", "Win+Banana", "Win+none", "Ctrl+", "F13", "Win+H"] {
+            let mut config: Config =
+                toml::from_str(&format!("[behavior]\ndrag_modifier = \"{invalid}\"")).unwrap();
+            let warnings = config.validate();
+            assert!(
+                warnings.iter().any(|w| w.field == "behavior.drag_modifier"),
+                "expected warning for {invalid:?}"
+            );
+            assert_eq!(config.behavior.drag_modifier, "none", "{invalid:?}");
         }
     }
 
@@ -4525,6 +4728,25 @@ secondary_default_width_preset = 4
     }
 
     #[test]
+    fn auto_column_width_config_defaults_and_validation() {
+        let mut config: Config = toml::from_str(
+            "[layout]\nauto_column_width = true\nauto_column_widths = [0.8, 0.0, 1.5]",
+        )
+        .unwrap();
+        assert!(config.layout.auto_column_width);
+        let warnings = config.validate();
+        assert_eq!(config.layout.auto_column_widths, [0.8, 0.5, 1.0 / 3.0]);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.field.starts_with("layout.auto_column_widths"))
+                .count(),
+            2
+        );
+        assert!(!Config::default().layout.auto_column_width);
+    }
+
+    #[test]
     fn test_validate_empty_width_presets_resets() {
         let mut config = Config::default();
         config.layout.width_presets = vec![];
@@ -4737,6 +4959,22 @@ secondary_default_width_preset = 4
     }
 
     #[test]
+    fn test_workspace_names_label_for() {
+        let mut config = Config::default();
+        config.workspaces.names = vec![
+            "web".to_string(),
+            "".to_string(),
+            "   \t  ".to_string(),
+            "  chat  ".to_string(),
+        ];
+        assert_eq!(config.workspaces.label_for(0), "1 web");
+        assert_eq!(config.workspaces.label_for(1), "2");
+        assert_eq!(config.workspaces.label_for(2), "3");
+        assert_eq!(config.workspaces.label_for(3), "4 chat");
+        assert_eq!(config.workspaces.label_for(8), "9");
+    }
+
+    #[test]
     fn test_workspace_names_parse_from_toml() {
         let toml = "[workspaces]\nnames = [\"web\", \"code\", \"chat\"]\n";
         let config: Config = toml::from_str(toml).expect("parse");
@@ -4750,6 +4988,61 @@ secondary_default_width_preset = 4
         assert_eq!(config.overview.render, OverviewRender::Live);
         assert_eq!(Config::default().overview.render, OverviewRender::Live);
         assert_eq!(config.overview.background_opacity, None);
+    }
+
+    #[test]
+    fn overview_layout_defaults_to_grid_and_parses_strip() {
+        let config: Config = toml::from_str("").expect("parse");
+        assert_eq!(config.overview.layout, OverviewLayout::Grid);
+        assert_eq!(Config::default().overview.layout, OverviewLayout::Grid);
+        assert_eq!(config.overview.zoom, 0.5);
+        assert_eq!(config.overview.backdrop_color, "262626");
+
+        let config: Config = toml::from_str(
+            "[overview]\nlayout = \"strip\"\nzoom = 0.4\nbackdrop_color = \"1a2B3c\"\n",
+        )
+        .expect("parse");
+        let mut restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(!restored
+            .validate()
+            .iter()
+            .any(|w| w.field.starts_with("overview.")));
+        assert_eq!(restored.overview.layout, OverviewLayout::Strip);
+        assert_eq!(restored.overview.zoom, 0.4);
+        assert_eq!(restored.overview.backdrop_color, "1a2B3c");
+    }
+
+    #[test]
+    fn overview_zoom_is_clamped_with_a_warning() {
+        for (zoom, expected) in [
+            ("0.1", 0.1),
+            ("0.75", 0.75),
+            ("0.09", 0.1),
+            ("-1.0", 0.1),
+            ("1", 0.75),
+            ("inf", 0.75),
+            ("nan", 0.5),
+        ] {
+            let mut config: Config =
+                toml::from_str(&format!("[overview]\nzoom = {zoom}\n")).expect("parse");
+            let unchanged = config.overview.zoom == expected;
+            let warned = config.validate().iter().any(|w| w.field == "overview.zoom");
+            assert_eq!(config.overview.zoom, expected, "{zoom}");
+            assert_eq!(warned, !unchanged, "{zoom}");
+        }
+    }
+
+    #[test]
+    fn overview_backdrop_color_resets_when_invalid() {
+        for color in ["ZZZZZZ", "FFF", "#262626", ""] {
+            let mut config = Config::default();
+            config.overview.backdrop_color = color.to_string();
+            let warnings = config.validate();
+            assert_eq!(config.overview.backdrop_color, "262626", "{color}");
+            assert!(warnings
+                .iter()
+                .any(|w| w.field == "overview.backdrop_color"));
+        }
     }
 
     #[test]

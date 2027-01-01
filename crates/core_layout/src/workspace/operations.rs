@@ -384,6 +384,7 @@ impl Workspace {
             column.maximized_restore = None;
             column.set_width(new_width);
             if column.width() != prev_width || column.width() != eff_w {
+                column.manual_width = true;
                 changed = true;
             }
             for wid in column.windows() {
@@ -523,6 +524,7 @@ impl Workspace {
         }
         let removed_focused = row.focused_column == index;
         let col = row.columns.remove(index);
+        row.auto_width_signature = None;
         for wid in col.windows() {
             self.minimized_windows.remove(wid);
             if self.fullscreen_window == Some(*wid) {
@@ -615,6 +617,7 @@ impl Workspace {
         let clamped = index.min(row.columns.len());
         let was_empty = row.columns.is_empty();
         row.columns.insert(clamped, column);
+        row.auto_width_signature = None;
         if !was_empty && row.focused_column >= clamped {
             row.focused_column += 1;
         }
@@ -643,6 +646,7 @@ impl Workspace {
         };
         if row.columns[source_col].is_empty() {
             row.columns.remove(source_col);
+            row.auto_width_signature = None;
         }
         row.columns[target_idx].add_window(wid);
         row.focused_column = target_idx;
@@ -673,6 +677,7 @@ impl Workspace {
         };
         if row.columns[source_col].is_empty() {
             row.columns.remove(source_col);
+            row.auto_width_signature = None;
             target_idx -= 1;
         }
         row.columns[target_idx].add_window(wid);
@@ -691,6 +696,7 @@ impl Workspace {
             return false;
         }
         let source_col = row.focused_column;
+        let manual_width = row.columns[source_col].manual_width;
         let (width, cache) = match &row.columns[source_col].maximized_restore {
             Some(restore) => (restore.original_width, restore.width_fraction_cache.clone()),
             None => (
@@ -707,8 +713,10 @@ impl Workspace {
             row.focused_window_in_column = old_len.saturating_sub(1);
         }
         let mut new_col = Column::new(wid, width);
+        new_col.manual_width = manual_width;
         new_col.width_fraction_cache = cache;
         row.columns.insert(source_col, new_col);
+        row.auto_width_signature = None;
         row.focused_window_in_column = 0;
         true
     }
@@ -722,6 +730,7 @@ impl Workspace {
             return false;
         }
         let source_col = row.focused_column;
+        let manual_width = row.columns[source_col].manual_width;
         let (width, cache) = match &row.columns[source_col].maximized_restore {
             Some(restore) => (restore.original_width, restore.width_fraction_cache.clone()),
             None => (
@@ -738,8 +747,10 @@ impl Workspace {
             row.focused_window_in_column = old_len.saturating_sub(1);
         }
         let mut new_col = Column::new(wid, width);
+        new_col.manual_width = manual_width;
         new_col.width_fraction_cache = cache;
         row.columns.insert(source_col + 1, new_col);
+        row.auto_width_signature = None;
         row.focused_column += 1;
         row.focused_window_in_column = 0;
         true
@@ -787,6 +798,7 @@ impl Workspace {
         };
         if row.columns[source].is_empty() {
             row.columns.remove(source);
+            row.auto_width_signature = None;
             if source < row.focused_column {
                 row.focused_column -= 1;
             }

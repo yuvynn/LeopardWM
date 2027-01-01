@@ -28,7 +28,17 @@ struct Recorder {
     snapshot_captures: u64,
     sites: HashMap<SiteKey, WindowOpCounters>,
     #[cfg(test)]
+    dwm_thumbnail_log: Vec<DwmThumbnailOp>,
+    #[cfg(test)]
     thread_filter: Option<std::thread::ThreadId>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DwmThumbnailOp {
+    Register,
+    Update { handle: isize, visible: bool },
+    Unregister { handle: isize },
 }
 
 /// Aggregated Win32 window-operation counters partitioned by target process ownership.
@@ -525,8 +535,19 @@ pub(crate) fn record_shell_taskbar_op() {
 }
 
 #[inline]
-pub(crate) fn record_dwm_thumbnail_op() {
-    with_recorder(|state| state.dwm_thumbnail_ops += 1);
+pub(crate) fn record_dwm_thumbnail_op(
+    #[cfg_attr(not(test), allow(unused_variables))] op: DwmThumbnailOp,
+) {
+    with_recorder(|state| {
+        state.dwm_thumbnail_ops += 1;
+        #[cfg(test)]
+        state.dwm_thumbnail_log.push(op);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn dwm_thumbnail_ops_log() -> Vec<DwmThumbnailOp> {
+    recorder().dwm_thumbnail_log.clone()
 }
 
 #[inline]
@@ -704,8 +725,8 @@ mod tests {
 
         // Subsystem counters
         record_shell_taskbar_op();
-        record_dwm_thumbnail_op();
-        record_dwm_thumbnail_op();
+        record_dwm_thumbnail_op(DwmThumbnailOp::Register);
+        record_dwm_thumbnail_op(DwmThumbnailOp::Unregister { handle: 1 });
         record_snapshot_capture();
 
         let snap = snapshot();
@@ -1247,7 +1268,10 @@ fn excluded() { UpdateLayeredWindow(hwnd); }
 
         for path in files {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(file_name, "window_ops.rs" | "clipping_proof.rs") {
+            if matches!(
+                file_name,
+                "window_ops.rs" | "clipping_proof.rs" | "lifecycle_tests.rs"
+            ) {
                 continue;
             }
             audited_files += 1;

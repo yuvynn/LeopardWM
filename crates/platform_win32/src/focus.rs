@@ -12,8 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
+    SetWindowPos, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+    SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
 };
 
 /// The current OS foreground window as a `WindowId`, if any. This is
@@ -131,6 +132,72 @@ pub fn restore_window_no_activate(window_id: WindowId) -> Result<(), Win32Error>
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             },
         )
+    }
+}
+
+/// Restore a minimized window without activating it or blocking on an
+/// unresponsive foreign owner.
+///
+/// If the owner is already marked unresponsive or does not answer a bounded
+/// `WM_NULL` probe, this fails without posting `ShowWindow` or
+/// `ShowWindowAsync`, avoiding a queued late restore. On an answering owner it
+/// posts `ShowWindowAsync(SW_SHOWNOACTIVATE)` and polls until a real deadline.
+pub fn restore_minimized_window_no_activate_async(
+    window_id: WindowId,
+    expected_token: Option<u64>,
+) -> Result<(), Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    let Some(identity) = crate::window_identity::capture_window_identity(hwnd) else {
+        return Err(Win32Error::WindowNotFound(window_id));
+    };
+    if expected_token.is_some_and(|token| identity.managed_lifetime_token != Some(token)) {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    if !unsafe { IsIconic(hwnd).as_bool() } {
+        return Ok(());
+    }
+    if crate::placement::is_marked_placement_owner(window_id)
+        || !window_thread_answers(hwnd, identity.thread_id, unsafe { GetCurrentThreadId() })
+    {
+        return Err(Win32Error::SetPositionFailed(format!(
+            "Owner of minimized window {} is unresponsive; skipping restore",
+            window_id
+        )));
+    }
+    if !crate::window_identity::window_identity_matches(hwnd, identity) {
+        return Err(Win32Error::WindowNotFound(window_id));
+    }
+    if !unsafe { IsIconic(hwnd).as_bool() } {
+        return Ok(());
+    }
+    crate::window_ops::record_show_window_async("focus::restore_minimized_async", hwnd);
+    if !unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) }.as_bool() {
+        return Err(Win32Error::SetPositionFailed(format!(
+            "ShowWindowAsync failed to restore minimized window {}",
+            window_id
+        )));
+    }
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(u64::from(MAXIMIZED_ASYNC_RESTORE_WAIT_MS));
+    loop {
+        if !crate::window_identity::window_identity_matches(hwnd, identity) {
+            return Err(Win32Error::WindowNotFound(window_id));
+        }
+        if !unsafe { IsIconic(hwnd).as_bool() } {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(Win32Error::SetPositionFailed(format!(
+                "Timed out restoring minimized window {} asynchronously",
+                window_id
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(
+            MAXIMIZED_ASYNC_RESTORE_POLL_MS,
+        )));
     }
 }
 
@@ -386,7 +453,7 @@ pub fn set_foreground_window_detailed(
     set_foreground_window_checked(hwnd, None)
 }
 
-fn set_foreground_window_checked(
+pub(crate) fn set_foreground_window_checked(
     window_id: WindowId,
     expected_identity: Option<crate::window_identity::WindowIdentity>,
 ) -> Result<ForegroundRequestOutcome, Win32Error> {
@@ -612,6 +679,53 @@ pub fn raise_window_no_activate(window_id: WindowId) -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// The window to insert `hwnd` after so that it comes next once the foreground
+/// window closes.
+pub(crate) fn behind_foreground(hwnd: HWND) -> HWND {
+    let topmost = |id: WindowId| crate::floating_topmost::is_topmost(HWND(id as usize as *mut _));
+    let own_id = hwnd.0 as usize as WindowId;
+    // It would lose that behind an ordinary window.
+    if topmost(own_id) {
+        return HWND_TOP;
+    }
+    let windows = crate::floating_topmost::z_order();
+    let windows = windows.into_iter().filter(|&id| id != own_id);
+    last_in_front(windows.map(|id| (id, topmost(id))), get_foreground_window())
+        .map_or(HWND_TOP, |id| HWND(id as usize as *mut _))
+}
+
+/// Which of `windows`, (id, always on top) front to back, an ordinary window
+/// next in line goes behind: `foreground`, or all always-on-top ones if that is
+/// one of them. `HWND_TOP` does not get past the ordinary windows of other apps
+/// from the background.
+fn last_in_front(
+    windows: impl Iterator<Item = (WindowId, bool)>,
+    foreground: Option<WindowId>,
+) -> Option<WindowId> {
+    let mut last_topmost = None;
+    for (id, topmost) in windows {
+        if topmost {
+            last_topmost = Some(id);
+        } else if Some(id) == foreground {
+            return foreground;
+        }
+    }
+    last_topmost
+}
+
+/// Make a window the one Windows activates when the foreground window closes,
+/// without activating it now.
+pub fn stack_behind_foreground(window_id: WindowId) -> Result<(), Win32Error> {
+    let hwnd = window_id_to_hwnd(window_id)?;
+    let flags = RAISE_WINDOW_FLAGS | SWP_ASYNCWINDOWPOS;
+    crate::window_ops::record_set_window_pos("focus::stack_behind_foreground", hwnd, flags);
+    unsafe { SetWindowPos(hwnd, Some(behind_foreground(hwnd)), 0, 0, 0, 0, flags) }.map_err(|e| {
+        Win32Error::SetPositionFailed(format!(
+            "Failed to stack window {window_id} behind the foreground window: {e}"
+        ))
+    })
+}
+
 /// Close a window by posting WM_CLOSE.
 ///
 /// This is a graceful close that allows the application to handle cleanup.
@@ -635,6 +749,18 @@ pub fn close_window(hwnd: WindowId) -> Result<(), Win32Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn next_in_line_goes_behind_the_foreground_and_everything_always_on_top() {
+        let behind = |windows: &[(u64, bool)], foreground| {
+            super::last_in_front(windows.iter().copied(), foreground)
+        };
+        let windows = [(1, true), (2, true), (3, false), (4, false)];
+        assert_eq!(behind(&windows, Some(3)), Some(3));
+        assert_eq!(behind(&windows, Some(4)), Some(4));
+        assert_eq!(behind(&windows, Some(1)), Some(2));
+        assert_eq!(behind(&windows, None), Some(2));
+        assert_eq!(behind(&[(3, false)], None), None);
+    }
 
     #[test]
     fn floating_above_tiled_raise_flags_preserve_focus_and_geometry() {

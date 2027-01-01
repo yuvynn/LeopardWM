@@ -76,6 +76,7 @@ pub(crate) struct DragState {
     /// Column width of the dragged window at drag start, used to preserve
     /// column width when moving across rows or creating new columns.
     pub(crate) source_column_width: Option<i32>,
+    pub(crate) source_manual_width: bool,
     pub(crate) reorder_highlight_active: bool,
 }
 
@@ -164,6 +165,10 @@ pub(crate) const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const WINDOW_MOVE_RECHECK_FIGHT_WINDOW: Duration = MOVED_OR_RESIZED_SUPPRESSION_WINDOW
     .saturating_add(MOVED_OR_RESIZED_SUPPRESSION_WINDOW)
     .saturating_add(PERIODIC_CHECK_INTERVAL);
+/// Corrections a window that ignores its app's minimum gets for growing past one
+/// target, and how long it must go without reporting oversized to get more.
+pub(crate) const OVERSIZE_CORRECTION_LIMIT: u8 = 3;
+pub(crate) const OVERSIZE_CORRECTION_RESET: Duration = Duration::from_secs(10);
 /// Max age for a `crossfade_sources` re-registration barrier entry. A
 /// crossfade runs ~130ms (8 frames); 2s is a generous bound. An entry
 /// older than this means its `CrossfadeComplete` never arrived (worker
@@ -197,6 +202,7 @@ pub(crate) struct RecentlyHiddenEntry {
 /// `None` means this session never recorded a token.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HiddenColumnWidth {
+    pub(crate) manual_width: bool,
     pub(crate) hidden_at: std::time::Instant,
     pub(crate) width: i32,
     pub(crate) managed_token: Option<u64>,
@@ -296,6 +302,15 @@ pub(crate) struct ElevationBlockedRecord {
 pub(crate) struct WindowMoveRecheckAttempt {
     pub(crate) target: (Rect, Visibility),
     pub(crate) issued_at: std::time::Instant,
+    pub(crate) gave_up: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OversizeCorrections {
+    pub(crate) target: Rect,
+    pub(crate) issued: u8,
+    /// Last oversize report for `target`, refused ones included.
+    pub(crate) last_seen: std::time::Instant,
     pub(crate) gave_up: bool,
 }
 
@@ -572,6 +587,14 @@ pub(crate) struct AppState {
     pub(crate) tab_strip_action_tx:
         Option<std::sync::mpsc::Sender<leopardwm_platform_win32::tab_strip::TabActionEvent>>,
     pub(crate) overview_open: bool,
+    /// The open strip overview; `None` as soon as it starts to close. The grid
+    /// only uses `overview_open`.
+    pub(crate) open_strip: Option<crate::overview_strip::OpenStrip>,
+    /// Monitor the strip overlay covers, until it has finished closing.
+    pub(crate) covered_monitor: Option<MonitorId>,
+    /// Whether the active `drag_state` began as a `#233` modifier drag.
+    /// Meaningful only while `drag_state` is `Some`.
+    pub(crate) active_drag_is_modifier: bool,
     /// The set last handed to the platform's topmost writer, so an unchanged
     /// set costs no call. `None` until the first request and after a full demotion.
     pub(crate) topmost_memo: Option<Vec<leopardwm_platform_win32::floating_topmost::FloatTarget>>,
@@ -592,7 +615,7 @@ pub(crate) struct AppState {
     /// Overview overlay. NOT constructed in `new` — lazily created on the
     /// first `show_overview` so tests (and headless runs) never spawn the
     /// interactive top-level window.
-    pub(crate) overview_overlay: Option<leopardwm_platform_win32::overview::OverviewOverlay>,
+    pub(crate) overview_overlay: Option<crate::overview_strip::Overlay>,
     /// Sender cloned into the overlay at lazy-init. Installed once during
     /// daemon startup (parallel to `tab_strip_action_tx`).
     pub(crate) overview_event_tx:
@@ -649,6 +672,9 @@ pub(crate) struct AppState {
     pub(crate) size_ignored_windows: HashSet<u64>,
     pub(crate) shell_cloaked_at_admission: HashMap<u64, std::time::Instant>,
     pub(crate) window_move_recheck_attempts: HashMap<u64, WindowMoveRecheckAttempt>,
+    /// Tiled windows sized below their app's minimum by an `ignore_min_size`
+    /// rule, each with its snap-back budget for growing past its current slot.
+    pub(crate) ignored_min_size_windows: HashMap<u64, Option<OversizeCorrections>>,
     /// Last-placed layout rect per managed window (in layout coordinates, the
     /// rect the layout engine asked for — not the OS-level window rect with
     /// invisible borders). Updated on every successful apply_layout. Used by
@@ -877,6 +903,10 @@ pub(crate) struct AppState {
     pub(crate) injected_snap_disable_attempt_count: AtomicUsize,
     #[cfg(test)]
     pub(crate) injected_window_maximized: HashMap<u64, bool>,
+    /// Overrides the resize-border probe for `MoveSizeStart` classification
+    /// tests so a press near a window edge can be scripted without a cursor.
+    #[cfg(test)]
+    pub(crate) injected_cursor_on_resize_border: HashMap<u64, bool>,
     #[cfg(test)]
     pub(crate) injected_press_count: Option<u64>,
     #[cfg(test)]
@@ -1093,6 +1123,7 @@ impl AppState {
     pub(crate) fn placement_platform_config(&self) -> PlatformConfig {
         let mut config = self.platform_config.clone();
         config.monitor_rects = self.monitors.values().map(|monitor| monitor.rect).collect();
+        config.ignore_min_size = self.ignored_min_size_windows.keys().copied().collect();
         config
     }
 
@@ -1155,9 +1186,7 @@ impl AppState {
         }
 
         if focused_monitor == 0 {
-            if let Some(&first_id) = monitor_map.keys().next() {
-                focused_monitor = first_id;
-            }
+            focused_monitor = monitor_map.keys().next().copied().unwrap_or(0);
         }
 
         let compiled_rules = config.compile_window_rules();
@@ -1216,6 +1245,9 @@ impl AppState {
             tab_strip_overlays: std::collections::HashMap::new(),
             tab_strip_action_tx: None,
             overview_open: false,
+            open_strip: None,
+            covered_monitor: None,
+            active_drag_is_modifier: false,
             topmost_memo: None,
             topmost_recheck: false,
             topmost_foreground: None,
@@ -1256,6 +1288,7 @@ impl AppState {
             size_ignored_windows: HashSet::new(),
             shell_cloaked_at_admission: HashMap::new(),
             window_move_recheck_attempts: HashMap::new(),
+            ignored_min_size_windows: HashMap::new(),
             last_placed_layout_rects: HashMap::new(),
             last_physical_presentations: HashMap::new(),
             pending_physical_presentations: HashMap::new(),
@@ -1376,6 +1409,8 @@ impl AppState {
             injected_snap_disable_attempt_count: AtomicUsize::new(0),
             #[cfg(test)]
             injected_window_maximized: HashMap::new(),
+            #[cfg(test)]
+            injected_cursor_on_resize_border: HashMap::new(),
             #[cfg(test)]
             injected_press_count: None,
             #[cfg(test)]
@@ -1791,6 +1826,7 @@ impl AppState {
             self.monitors.get(&monitor_id).is_none_or(|m| m.is_primary),
         );
 
+        let reduce_motion = !self.desktop_may_animate();
         let config = &self.config;
         let ws_vec = self.workspaces.get_mut(&monitor_id)?;
         while ws_vec.len() <= idx {
@@ -1808,7 +1844,7 @@ impl AppState {
             ws.set_fit_unfocused(config.layout.fit_unfocused);
             ws.set_single_column_full_width(config.layout.single_column_full_width);
             ws.set_center_columns(config.layout.center_columns.center_columns.into());
-            ws.set_reduce_motion(self.reduce_motion);
+            ws.set_reduce_motion(reduce_motion);
             ws.set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
             ws_vec.push(ws);
         }

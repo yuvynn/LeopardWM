@@ -213,6 +213,18 @@ impl AppState {
         // Reload can change ghost-animation settings or monitor assumptions;
         // abort the in-flight transition before applying the new config.
         self.abort_active_ghost_transition();
+        let layout_changed = self.config.overview.layout != config.overview.layout;
+        let was_strip = self.open_strip.is_some();
+        if self.overview_open
+            && (layout_changed
+                || (!was_strip
+                    && self.config.overview.all_monitors != config.overview.all_monitors))
+        {
+            self.hide_overview();
+            if layout_changed && was_strip {
+                self.overview_focus_pending = false;
+            }
+        }
         let old_border_on = self.config.appearance.active_border;
         let previous_fixed_size_windows = self.config.behavior.fixed_size_windows;
         if self.config.layout.offscreen_mode != config.layout.offscreen_mode {
@@ -231,6 +243,7 @@ impl AppState {
             &self.config.gestures.secondary_scroll_modifier,
         );
         leopardwm_platform_win32::set_wheel_swipes(self.config.gestures.wheel_swipes);
+        leopardwm_platform_win32::set_drag_modifier(&self.config.behavior.drag_modifier);
 
         self.refresh_high_contrast();
 
@@ -265,6 +278,11 @@ impl AppState {
             );
 
             for (ws_idx, workspace) in ws_vec.iter_mut().enumerate() {
+                // Clear cached automatic sizing on every workspace, even inactive
+                // ones: an off/on cycle must not retain an old manual width.
+                if !self.config.layout.auto_column_width {
+                    workspace.auto_size_columns(viewport_width, None);
+                }
                 // Read the previously-applied scaled gap values from the workspace
                 // (not the raw config values) so rescale_column_widths works correctly.
                 let old_gap = workspace.gap();
@@ -918,6 +936,15 @@ impl AppState {
             .copied()
             .find(|&w| w != window_id);
         Some((row, col, sibling))
+    }
+
+    /// Where to flash the snap hint after a resize command. Not over the strip
+    /// overview, which shows the column somewhere else.
+    pub(crate) fn resize_hint_rect(&self) -> Option<Rect> {
+        if !self.config.snap_hints.enabled || self.open_strip.is_some() {
+            return None;
+        }
+        self.get_focused_column_rect()
     }
 
     pub(crate) fn get_focused_column_rect(&self) -> Option<Rect> {

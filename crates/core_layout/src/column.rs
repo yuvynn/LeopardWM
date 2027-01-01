@@ -18,6 +18,9 @@ pub enum ColumnMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
     pub(crate) width: i32,
+    /// User-selected width is preserved by automatic sizing.
+    #[serde(default)]
+    pub(crate) manual_width: bool,
     pub(crate) windows: Vec<WindowId>,
     /// Parallel to `windows`; an empty vector means equal distribution.
     #[serde(default)]
@@ -47,6 +50,7 @@ pub(crate) struct MaximizedColumnRestore {
 impl PartialEq for Column {
     fn eq(&self, other: &Self) -> bool {
         self.width == other.width
+            && self.manual_width == other.manual_width
             && self.windows == other.windows
             && self.height_weights == other.height_weights
             && self.mode == other.mode
@@ -58,6 +62,7 @@ impl Column {
     pub fn new(window_id: WindowId, width: i32) -> Self {
         Self {
             width: width.max(MIN_COLUMN_WIDTH),
+            manual_width: false,
             windows: vec![window_id],
             height_weights: vec![1.0],
             mode: ColumnMode::Vertical,
@@ -70,6 +75,7 @@ impl Column {
     pub fn empty(width: i32) -> Self {
         Self {
             width: width.max(MIN_COLUMN_WIDTH),
+            manual_width: false,
             windows: Vec::new(),
             height_weights: Vec::new(),
             mode: ColumnMode::Vertical,
@@ -129,6 +135,10 @@ impl Column {
 
     pub fn width(&self) -> i32 {
         self.width
+    }
+
+    pub fn has_manual_width(&self) -> bool {
+        self.manual_width
     }
 
     /// Sets width in pixels, clamped to at least 100.

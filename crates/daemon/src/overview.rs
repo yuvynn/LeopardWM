@@ -1,11 +1,13 @@
 //! Build overview geometry without constructing the overlay window. Overlay
 //! creation is lazy and requires an event sender; headless tests omit it.
 
+use crate::config::OverviewLayout;
+use crate::overview_strip::Overlay;
 use crate::state::AppState;
 use leopardwm_core_layout::{Rect, Visibility, Workspace};
 use leopardwm_platform_win32::overview::{
-    OverviewCard, OverviewDirection, OverviewModel, OverviewOverlay, OverviewRow,
-    DEFAULT_ACCENT_BGR, PANEL_INNER_PAD, SELECT_PAD, VIEWPORT_RING_PAD,
+    OverviewCard, OverviewDirection, OverviewModel, OverviewRow, DEFAULT_ACCENT_BGR,
+    PANEL_INNER_PAD, SELECT_PAD, VIEWPORT_RING_PAD,
 };
 use tracing::{info, warn};
 
@@ -159,9 +161,23 @@ impl AppState {
         if self.overview_open
             && leopardwm_platform_win32::overview::is_input_session_current(generation)
         {
-            match self.build_overview_model_with_selection(Some(wid)) {
+            let target_monitor = if self.config.overview.all_monitors {
+                let Some((monitor, _)) = self.find_window_workspace(wid) else {
+                    if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
+                        overlay.cancel_window_move(generation);
+                    }
+                    // Refresh each overlay from its own monitor after the card
+                    // disappears, including when a monitor loses its last card.
+                    self.refresh_overview_model();
+                    return response;
+                };
+                monitor
+            } else {
+                self.focused_monitor
+            };
+            match self.build_overview_model_for_monitor(target_monitor, Some(wid)) {
                 Some((_, model)) => {
-                    if let Some(overlay) = &self.overview_overlay {
+                    if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
                         overlay.complete_window_move(model, wid, generation);
                     }
                 }
@@ -169,7 +185,11 @@ impl AppState {
                     generation,
                 ) =>
                 {
-                    self.hide_overview()
+                    if self.config.overview.all_monitors {
+                        self.refresh_overview_model();
+                    } else {
+                        self.hide_overview();
+                    }
                 }
                 None => {}
             }
@@ -177,7 +197,7 @@ impl AppState {
         response
     }
 
-    fn transfer_overview_window(
+    pub(crate) fn transfer_overview_window(
         &mut self,
         wid: u64,
         forward: bool,
@@ -191,7 +211,9 @@ impl AppState {
         let Some((monitor, source)) = self.find_window_workspace(wid) else {
             return IpcResponse::Ok;
         };
-        if monitor != self.focused_monitor {
+        if (self.open_strip.is_some() || !self.config.overview.all_monitors)
+            && monitor != self.focused_monitor
+        {
             return IpcResponse::Ok;
         }
         #[cfg(not(test))]
@@ -211,25 +233,61 @@ impl AppState {
 
     // Rows exclude empty and fully minimized workspaces.
     pub(crate) fn build_overview_model(&mut self) -> Option<(Rect, OverviewModel)> {
-        let selection = self
-            .overview_overlay
-            .as_ref()
-            .and_then(OverviewOverlay::selected_window_id);
+        let selection = match &self.overview_overlay {
+            Some(Overlay::Grid(overlay)) => overlay.selected_window_id(),
+            _ => None,
+        };
         self.build_overview_model_with_selection(selection)
+    }
+
+    /// Focused window of the focused monitor's active workspace, floating
+    /// focus first.
+    pub(crate) fn overview_focused_window(&self) -> Option<u64> {
+        self.focused_floating_window()
+            .or_else(|| self.focused_workspace()?.focused_window())
     }
 
     fn build_overview_model_with_selection(
         &mut self,
         selection: Option<u64>,
     ) -> Option<(Rect, OverviewModel)> {
-        let monitor = self.focused_monitor;
+        self.build_overview_model_for_monitor(self.focused_monitor, selection)
+    }
+
+    /// Build overview models for every connected monitor that has at least one
+    /// non-empty, non-minimized workspace.
+    pub(crate) fn build_overview_models_for_all_monitors(
+        &mut self,
+    ) -> Vec<(leopardwm_platform_win32::MonitorId, Rect, OverviewModel)> {
+        let mut monitor_ids: Vec<_> = self.monitors.keys().copied().collect();
+        monitor_ids.sort_unstable();
+        let mut out = Vec::with_capacity(monitor_ids.len());
+        for monitor in monitor_ids {
+            let selection = match &self.overview_overlay {
+                Some(Overlay::Grid(overlay)) => overlay.selected_window_id_for(monitor),
+                _ => None,
+            };
+            if let Some((rect, model)) = self.build_overview_model_for_monitor(monitor, selection) {
+                out.push((monitor, rect, model));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn build_overview_model_for_monitor(
+        &mut self,
+        monitor: leopardwm_platform_win32::MonitorId,
+        selection: Option<u64>,
+    ) -> Option<(Rect, OverviewModel)> {
         let work_area = self.monitors.get(&monitor)?.work_area;
         let ws_vec = self.workspaces.get(&monitor)?;
         let active_idx = self.active_workspace_idx(monitor);
 
-        let focused_wid = self
-            .focused_floating_window()
-            .or_else(|| ws_vec.get(active_idx).and_then(|ws| ws.focused_window()));
+        let focused_wid = if monitor == self.focused_monitor {
+            self.overview_focused_window()
+        } else {
+            ws_vec.get(active_idx).and_then(|ws| ws.focused_window())
+        };
 
         // Only windows that yield cards count: a workspace whose every
         // window is minimized would render an empty ghost row. The same
@@ -289,25 +347,9 @@ impl AppState {
         if non_empty.is_empty() {
             return None;
         }
-        // Fill the icon cache before the row loop re-borrows the
-        // workspaces: a `get_window_icon` miss costs up to three 50ms
-        // `SendMessageTimeoutW` probes against a hung app, so rebuilds
-        // (one per window event while the overview is open) must not
-        // re-probe every card. Reuse an observation only when it came from
-        // the current synchronous refresh scope.
-        for wid in icon_wids {
-            if self.overview_icon_cache.contains_key(&wid) {
-                continue;
-            }
-            let icon = if let Some(scoped) = self.refresh_icon_observations.as_mut() {
-                *scoped
-                    .entry(wid)
-                    .or_insert_with(|| leopardwm_platform_win32::get_window_icon(wid))
-            } else {
-                leopardwm_platform_win32::get_window_icon(wid)
-            };
-            self.overview_icon_cache.insert(wid, icon);
-        }
+        // Fill the icon cache before the row loop re-borrows the workspaces.
+        self.fill_overview_icon_cache(icon_wids);
+        self.prepare_strip_auto_widths(monitor);
         let ws_vec = self.workspaces.get(&monitor)?;
 
         let geoms = layout_overview_rows(work_area.width, work_area.height, non_empty.len());
@@ -341,10 +383,7 @@ impl AppState {
                     first.selected = true;
                 }
             }
-            let label = match self.config.workspaces.name_for(ws_idx) {
-                Some(name) => format!("{} {}", ws_idx + 1, name),
-                None => format!("{}", ws_idx + 1),
-            };
+            let label = self.config.workspaces.label_for(ws_idx);
             let panel_w = match content_w {
                 Some(cw) => (cw + 2 * BODY_INSET).min(geom.panel.width),
                 None => geom.panel.width, // no visible content: keep full width
@@ -392,25 +431,31 @@ impl AppState {
         }
     }
 
-    /// Request snapshots of the focused monitor's active-workspace windows.
+    /// Request snapshots of active-workspace windows on the overview monitor(s).
     /// No-op unless `[overview] render = "snapshot"`.
     pub(crate) fn capture_overview_snapshots(&self) {
         if self.config.overview.render != crate::config::OverviewRender::Snapshot {
             return;
         }
-        let monitor = self.focused_monitor;
-        let idx = self.active_workspace_idx(monitor);
-        let Some(ws) = self.workspaces.get(&monitor).and_then(|v| v.get(idx)) else {
-            return;
+        let monitors: Vec<_> = if self.config.overview.all_monitors {
+            self.monitors.keys().copied().collect()
+        } else {
+            vec![self.focused_monitor]
         };
-        for wid in ws.all_window_ids() {
-            if !ws.is_minimized(wid) {
-                self.request_overview_snapshot(wid);
+        for monitor in monitors {
+            let idx = self.active_workspace_idx(monitor);
+            let Some(ws) = self.workspaces.get(&monitor).and_then(|v| v.get(idx)) else {
+                continue;
+            };
+            for wid in ws.all_window_ids() {
+                if !ws.is_minimized(wid) {
+                    self.request_overview_snapshot(wid);
+                }
             }
         }
     }
 
-    fn overview_anim_ms(&self) -> u32 {
+    pub(crate) fn overview_anim_ms(&self) -> u32 {
         if self.reduce_motion {
             return 0;
         }
@@ -675,31 +720,77 @@ impl AppState {
         // Aborting BEFORE the model build also clears `ghost_handles`, so
         // those windows get live preview cards instead of placeholders.
         self.abort_active_ghost_transition();
-        // Request a best-effort refresh while active windows are still on screen.
-        self.capture_overview_snapshots();
-        let Some((overlay_rect, model)) = self.build_overview_model() else {
+        // Cancel any active modifier drag BEFORE building models so a detached
+        // source returns to its workspace and an ordinary moved tile snaps back.
+        // Unrelated native OS drags are left untouched.
+        self.cancel_modifier_drag_for_overview();
+        let layout = self.overview_layout();
+        if layout == OverviewLayout::Grid {
+            // Request a best-effort refresh while active windows are still on screen.
+            self.capture_overview_snapshots();
+            if self.config.overview.all_monitors {
+                let entries = self.build_overview_models_for_all_monitors();
+                if entries.is_empty() {
+                    info!("Overview not shown: no non-empty workspaces on any monitor");
+                    return;
+                }
+                if !self.ensure_overview_overlay(layout) {
+                    return;
+                }
+                // Floats come down before the overlay is shown, so none covers its first frame.
+                self.overview_open = true;
+                self.reconcile_floating_topmost(false);
+                let focused_monitor = self.focused_monitor;
+                if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
+                    overlay.show_all(entries, focused_monitor);
+                }
+                return;
+            }
+        }
+        let Some((overlay_rect, model)) = self.build_overlay_model(layout) else {
             info!("Overview not shown: no non-empty workspaces on the focused monitor");
             return;
         };
+        if !self.ensure_overview_overlay(layout) {
+            return;
+        }
+        // Floats come down before the overlay is shown, so none covers its first frame.
+        self.overview_open = true;
+        self.begin_strip(overlay_rect, &model);
+        self.reconcile_floating_topmost(false);
+        if let Some(overlay) = &self.overview_overlay {
+            overlay.show(overlay_rect, model);
+        }
+        self.settle_desktop_under_strip();
+    }
+
+    fn cancel_modifier_drag_for_overview(&mut self) {
+        leopardwm_platform_win32::cancel_active_modifier_drag();
+        if self.active_drag_is_modifier {
+            if let Some(hwnd) = self.drag_state.as_ref().map(|d| d.hwnd) {
+                self.cancel_modifier_drag(hwnd);
+            }
+        }
+    }
+
+    fn ensure_overview_overlay(&mut self, layout: OverviewLayout) -> bool {
+        // Tear down an overlay of the other layout before creating its replacement.
+        self.overview_overlay
+            .take_if(|overlay| overlay.layout() != layout);
         if self.overview_overlay.is_none() {
             if let Some(tx) = self.overview_event_tx.clone() {
-                match OverviewOverlay::new(tx) {
+                match Overlay::new(layout, tx) {
                     Ok(overlay) => self.overview_overlay = Some(overlay),
                     Err(e) => {
                         // Don't mark the overview open: refresh loops must
                         // never run against a missing overlay.
                         warn!("Failed to create overview overlay: {}", e);
-                        return;
+                        return false;
                     }
                 }
             }
         }
-        // Floats come down before the overlay is shown, so none covers its first frame.
-        self.overview_open = true;
-        self.reconcile_floating_topmost(false);
-        if let Some(overlay) = &self.overview_overlay {
-            overlay.show(overlay_rect, model);
-        }
+        true
     }
 
     /// Hide the overview overlay instantly. When it actually closes an
@@ -712,6 +803,9 @@ impl AppState {
     /// no-op and only the daemon bookkeeping (open flag, foreground
     /// sync) runs here.
     pub(crate) fn hide_overview(&mut self) {
+        if self.close_strip(false) {
+            return;
+        }
         let was_open = self.overview_open;
         if let Some(overlay) = &self.overview_overlay {
             overlay.hide();
@@ -726,13 +820,44 @@ impl AppState {
     // composes underneath it while the daemon proceeds with activation.
     // None closes toward the active workspace.
     pub(crate) fn hide_overview_animated(&mut self, target_workspace: Option<usize>) {
+        self.hide_overview_animated_for(None, target_workspace);
+    }
+
+    pub(crate) fn hide_overview_animated_for(
+        &mut self,
+        target_monitor: Option<leopardwm_platform_win32::MonitorId>,
+        target_workspace: Option<usize>,
+    ) {
+        if self.close_strip(true) {
+            return;
+        }
         let was_open = self.overview_open;
         if let Some(overlay) = &self.overview_overlay {
-            overlay.hide_animated(target_workspace);
+            overlay.hide_animated_for(target_monitor, target_workspace);
         }
         self.overview_open = false;
         if was_open {
             self.sync_foreground_window();
+        }
+    }
+
+    /// A `get_window_icon` miss costs up to three 50ms `SendMessageTimeoutW`
+    /// probes against a hung app, so rebuilds (one per window event while the
+    /// overview is open) must not probe every window again. Reuse an
+    /// observation only when it came from the current synchronous refresh scope.
+    pub(crate) fn fill_overview_icon_cache(&mut self, wids: Vec<u64>) {
+        for wid in wids {
+            if self.overview_icon_cache.contains_key(&wid) {
+                continue;
+            }
+            let icon = if let Some(scoped) = self.refresh_icon_observations.as_mut() {
+                *scoped
+                    .entry(wid)
+                    .or_insert_with(|| leopardwm_platform_win32::get_window_icon(wid))
+            } else {
+                leopardwm_platform_win32::get_window_icon(wid)
+            };
+            self.overview_icon_cache.insert(wid, icon);
         }
     }
 
@@ -747,9 +872,11 @@ impl AppState {
             return;
         };
         let switching = ws_idx != self.active_workspace_idx(monitor);
-        if switching {
+        // The strip closes only once the selection is in place.
+        let strip_open = self.open_strip.is_some();
+        if switching && !strip_open {
             // The switch samples the outgoing foreground to remember floating focus.
-            self.hide_overview_animated(Some(ws_idx));
+            self.hide_overview_animated_for(Some(monitor), Some(ws_idx));
         }
         let viewport_width = self.viewport_width_for(monitor);
         let follows_focus = self.config.behavior.fullscreen_follows_focus;
@@ -794,7 +921,9 @@ impl AppState {
                 layout,
                 Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
             );
-            self.close_overview_for_selection(ws_idx, wid, completed);
+            if !strip_open {
+                self.close_overview_for_selection(ws_idx, wid, completed);
+            }
             if let Err(error) = layout {
                 warn!("Overview layout application failed: {}", error);
                 return;
@@ -805,7 +934,7 @@ impl AppState {
             // Cross-workspace switches already aligned and synced `wid` inside
             // `switch_workspace_on_monitor`.
             self.previous_focused_hwnd = floating.then_some(wid);
-            crate::ui_sync::restore_minimized_for_focus(wid);
+            self.restore_minimized_for_focus(wid);
             self.sync_foreground_window();
         }
     }
@@ -830,16 +959,30 @@ impl AppState {
             #[cfg(test)]
             self.foreground_sync_targets
                 .push(Some(placeholder.window_id()));
-            if let Some(overlay) = &self.overview_overlay {
-                overlay.hide_for_reveal(ws_idx, placeholder);
+            if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
+                overlay.hide_for_reveal(self.focused_monitor, ws_idx, placeholder);
             }
         } else if let Some(overlay) = &self.overview_overlay {
-            overlay.hide_animated(Some(ws_idx));
+            overlay.hide_animated_for(Some(self.focused_monitor), Some(ws_idx));
         }
+    }
+
+    /// Whether a close event sent during `cycle` is about the overview that is
+    /// open now, not an earlier one.
+    pub(crate) fn is_open_overview_cycle(&self, cycle: u64) -> bool {
+        self.overview_open
+            && self
+                .overview_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.is_current_cycle(cycle))
     }
 
     pub(crate) fn refresh_overview_model(&mut self) {
         if !self.overview_open {
+            return;
+        }
+        if self.open_strip.is_some() {
+            self.refresh_strip();
             return;
         }
         // Overlay-owned close in flight (Esc/backdrop/focus loss):
@@ -849,11 +992,20 @@ impl AppState {
         if self
             .overview_overlay
             .as_ref()
-            .is_some_and(OverviewOverlay::is_closing)
+            .is_some_and(Overlay::is_closing)
         {
             return;
         }
-        match self.build_overview_model() {
+        if self.config.overview.all_monitors {
+            let entries = self.build_overview_models_for_all_monitors();
+            if entries.is_empty() {
+                self.hide_overview();
+            } else if let Some(Overlay::Grid(overlay)) = &self.overview_overlay {
+                overlay.update_models(entries);
+            }
+            return;
+        }
+        match self.build_overlay_model(self.overview_layout()) {
             Some((_, model)) => {
                 if let Some(overlay) = &self.overview_overlay {
                     overlay.update_model(model);
@@ -2831,6 +2983,294 @@ mod tests {
         assert_eq!(
             card_201.from_rect.unwrap().x,
             card_101.from_rect.unwrap().x - 500
+        );
+    }
+
+    #[test]
+    fn test_all_monitors_overview_builds_per_monitor_models_and_skips_empty() {
+        let mut config = Config::default();
+        config.overview.all_monitors = true;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                    work_area: Rect::new(0, 0, 1920, 1040),
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(1920, 0, 2560, 1440),
+                    work_area: Rect::new(1920, 0, 2560, 1400),
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 3,
+                    rect: Rect::new(-1920, 0, 1920, 1080),
+                    work_area: Rect::new(-1920, 0, 1920, 1040),
+                    is_primary: false,
+                    device_name: "DISPLAY3".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        state
+            .ensure_workspace_exists(2, 1)
+            .unwrap()
+            .insert_window(202, None)
+            .unwrap();
+
+        let entries = state.build_overview_models_for_all_monitors();
+        assert_eq!(entries.len(), 2, "empty monitor 3 should be omitted");
+        assert_eq!(entries[0].0, 1);
+        assert_eq!(entries[0].1, Rect::new(0, 0, 1920, 1040));
+        assert_eq!(entries[0].2.rows.len(), 1);
+        assert_eq!(entries[0].2.rows[0].cards[0].window_id, 101);
+
+        assert_eq!(entries[1].0, 2);
+        assert_eq!(entries[1].1, Rect::new(1920, 0, 2560, 1400));
+        assert_eq!(entries[1].2.rows.len(), 1);
+        assert_eq!(entries[1].2.rows[0].workspace_index, 1);
+        assert_eq!(entries[1].2.rows[0].cards[0].window_id, 202);
+    }
+
+    #[test]
+    fn test_all_monitors_show_overview_opens_when_only_secondary_has_windows() {
+        let mut config = Config::default();
+        config.overview.all_monitors = true;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                    work_area: Rect::new(0, 0, 1920, 1040),
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(1920, 0, 1920, 1080),
+                    work_area: Rect::new(1920, 0, 1920, 1040),
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state.focused_monitor = 1;
+        state
+            .ensure_workspace_exists(2, 0)
+            .unwrap()
+            .insert_window(201, None)
+            .unwrap();
+
+        state.show_overview();
+        assert!(
+            state.overview_open,
+            "all_monitors overview should open even when focused monitor has no windows"
+        );
+    }
+
+    #[test]
+    fn test_overview_all_monitors_config_defaults_false_and_parses_true() {
+        assert!(!Config::default().overview.all_monitors);
+        let parsed: Config = toml::from_str("[overview]\nall_monitors = true\n").unwrap();
+        assert!(parsed.overview.all_monitors);
+    }
+
+    #[test]
+    fn test_apply_config_closes_overview_when_all_monitors_changes() {
+        let mut state = AppState::new_with_config(
+            Config::default(),
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".to_string(),
+                scale_factor: 1.0,
+            }],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        state.show_overview();
+        assert!(state.overview_open);
+
+        // Reload with unchanged all_monitors leaves Overview open.
+        let same = Config::default();
+        state.apply_config(same);
+        assert!(state.overview_open);
+
+        // Reload toggling all_monitors off -> on closes Overview.
+        let mut enabled = Config::default();
+        enabled.overview.all_monitors = true;
+        state.apply_config(enabled.clone());
+        assert!(!state.overview_open);
+
+        // Reopen with all_monitors = true: unchanged reload stays open,
+        // toggling back on -> off closes Overview.
+        state.show_overview();
+        assert!(state.overview_open);
+        state.apply_config(enabled);
+        assert!(state.overview_open);
+        state.apply_config(Config::default());
+        assert!(!state.overview_open);
+    }
+
+    #[test]
+    fn test_all_monitors_secondary_previews_use_secondary_work_area_for_auto_and_full_width() {
+        let mut config = Config::default();
+        config.overview.all_monitors = true;
+        config.layout.auto_column_width = true;
+        config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+        config.layout.single_column_full_width = false;
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.outer_gap_top = 0;
+        config.layout.outer_gap_bottom = 0;
+        let mut state = AppState::new_with_config(
+            config.clone(),
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                    work_area: Rect::new(0, 0, 1920, 1040),
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(1920, 0, 1080, 1920),
+                    work_area: Rect::new(1920, 0, 1080, 1880),
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        let secondary_ws = state.ensure_workspace_exists(2, 0).unwrap();
+        secondary_ws.set_outer_gaps(0, 0, 0, 0);
+        secondary_ws.set_gap(0);
+        secondary_ws.insert_window(201, None).unwrap();
+        secondary_ws.auto_size_columns(1080, Some(config.layout.auto_column_widths));
+
+        let entries = state.build_overview_models_for_all_monitors();
+        let (_, rect, model) = entries.iter().find(|(m, _, _)| *m == 2).unwrap();
+        assert_eq!(*rect, Rect::new(1920, 0, 1080, 1880));
+        let card = &model.rows[0].cards[0];
+        let auto_aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        let expected_auto = (1080.0 * 0.6) / 1880.0;
+        assert!(
+            (auto_aspect - expected_auto).abs() < 0.05,
+            "auto_column_width secondary aspect {auto_aspect:.3} != {expected_auto:.3}"
+        );
+
+        // Enabling single_column_full_width overrides the lone column width
+        // to the secondary monitor's full work area width, not the primary's.
+        let mut full_config = config;
+        full_config.layout.single_column_full_width = true;
+        state.apply_config(full_config);
+        let entries = state.build_overview_models_for_all_monitors();
+        let (_, _, model) = entries.iter().find(|(m, _, _)| *m == 2).unwrap();
+        let card = &model.rows[0].cards[0];
+        let full_aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        let expected_full = 1080.0 / 1880.0;
+        assert!(
+            (full_aspect - expected_full).abs() < 0.05,
+            "single_column_full_width secondary aspect {full_aspect:.3} != {expected_full:.3}"
+        );
+    }
+
+    #[test]
+    fn test_grid_overview_prepares_auto_widths_for_stale_secondary_inactive_workspace() {
+        let mut config = Config::default();
+        config.overview.all_monitors = true;
+        config.layout.auto_column_width = true;
+        config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+        config.layout.single_column_full_width = false;
+        config.layout.gap = 0;
+        config.layout.outer_gap_left = 0;
+        config.layout.outer_gap_right = 0;
+        config.layout.outer_gap_top = 0;
+        config.layout.outer_gap_bottom = 0;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 1,
+                    rect: Rect::new(0, 0, 1920, 1080),
+                    work_area: Rect::new(0, 0, 1920, 1040),
+                    is_primary: true,
+                    device_name: "DISPLAY1".to_string(),
+                    scale_factor: 1.0,
+                },
+                MonitorInfo {
+                    monitor_path: None,
+                    id: 2,
+                    rect: Rect::new(1920, 0, 1080, 1920),
+                    work_area: Rect::new(1920, 0, 1080, 1880),
+                    is_primary: false,
+                    device_name: "DISPLAY2".to_string(),
+                    scale_factor: 1.0,
+                },
+            ],
+        );
+        state
+            .ensure_workspace_exists(1, 0)
+            .unwrap()
+            .insert_window(101, None)
+            .unwrap();
+        state
+            .ensure_workspace_exists(2, 0)
+            .unwrap()
+            .insert_window(201, None)
+            .unwrap();
+        let secondary_inactive = state.ensure_workspace_exists(2, 1).unwrap();
+        secondary_inactive.set_outer_gaps(0, 0, 0, 0);
+        secondary_inactive.set_gap(0);
+        secondary_inactive.insert_window(202, Some(200)).unwrap();
+
+        let entries = state.build_overview_models_for_all_monitors();
+        let (_, _, model) = entries.iter().find(|(m, _, _)| *m == 2).unwrap();
+        let inactive_row = model.rows.iter().find(|r| r.workspace_index == 1).unwrap();
+        assert!(!inactive_row.is_active);
+        let card = &inactive_row.cards[0];
+        let aspect = f64::from(card.rect.width) / f64::from(card.rect.height);
+        let expected = (1080.0 * 0.6) / 1880.0;
+        assert!(
+            (aspect - expected).abs() < 0.05,
+            "stale secondary inactive workspace aspect {aspect:.3} != {expected:.3}"
         );
     }
 }

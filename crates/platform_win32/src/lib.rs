@@ -9,6 +9,7 @@
 //! - Visual overlay for snap hints
 
 pub mod autostart;
+mod bitmap;
 pub mod border;
 pub mod clipboard;
 pub mod dialog;
@@ -20,6 +21,7 @@ pub mod keyboard_hook;
 pub mod mouse_hook;
 pub mod overlay;
 pub mod overview;
+pub mod overview_strip;
 mod raw_touchpad;
 pub mod shell;
 pub mod snapshot;
@@ -58,7 +60,8 @@ pub use hotkeys::*;
 pub use keyboard_hook::*;
 pub use mouse_hook::*;
 pub use user_press::{
-    arm_drag_float, disarm_drag_float, install_mouse_press_hook, user_press_count,
+    arm_drag_float, cancel_active_modifier_drag, disarm_drag_float, install_mouse_press_hook,
+    modifier_drag_stopped, set_drag_modifier, stop_modifier_drag, user_press_count,
     MousePressHookHandle,
 };
 
@@ -74,13 +77,16 @@ pub use enumeration::{
     monitor_left_of, monitor_next, monitor_right_of, monitor_to_left, monitor_to_right,
     monitors_by_position, TopLevelWindowIdCollection,
 };
-pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, WindowEvent};
+pub use event_hooks::{
+    install_event_hooks, EventHookHandle, ModifierDragDrop, MoveStartCapture, WindowEvent,
+};
 pub use focus::{
     close_window, current_event_time_ms, cursor_warp_point_in_bounds, get_foreground_window,
-    ms_since_last_user_input, raise_window_no_activate, restore_window_no_activate,
-    set_foreground_window, set_foreground_window_detailed, set_foreground_window_if_responsive,
-    set_foreground_window_if_responsive_detailed, warp_cursor_to_point, warp_cursor_to_window,
-    window_answers_within, ForegroundRequestOutcome,
+    ms_since_last_user_input, raise_window_no_activate, restore_minimized_window_no_activate_async,
+    restore_window_no_activate, set_foreground_window, set_foreground_window_detailed,
+    set_foreground_window_if_responsive, set_foreground_window_if_responsive_detailed,
+    stack_behind_foreground, warp_cursor_to_point, warp_cursor_to_window, window_answers_within,
+    ForegroundRequestOutcome,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;
@@ -119,11 +125,12 @@ pub use window_identity::{
 };
 pub use window_query::{
     cursor_is_over_monitor_desktop, cursor_is_over_window, get_cursor_pos, get_window_chrome_rect,
-    get_window_corner_radius, get_window_icon, get_window_visible_rect, is_cursor_on_resize_border,
-    is_dialog_like_window, is_fixed_caption_window, is_frameless_fixed_size_window,
-    is_frameless_popup, is_popup_of, is_shift_key_pressed, is_transient_system_popup,
-    is_valid_window, is_window_effectively_visible, is_window_maximized, is_window_shell_cloaked,
-    is_window_valid, is_window_visible, window_minimized_state, window_presence, WindowPresence,
+    get_window_corner_radius, get_window_icon, get_window_visible_rect,
+    is_borderless_fullscreen_window, is_cursor_on_resize_border, is_dialog_like_window,
+    is_fixed_caption_window, is_frameless_fixed_size_window, is_frameless_popup, is_popup_of,
+    is_shift_key_pressed, is_transient_system_popup, is_valid_window,
+    is_window_effectively_visible, is_window_maximized, is_window_shell_cloaked, is_window_valid,
+    is_window_visible, window_minimized_state, window_presence, WindowPresence,
 };
 pub use window_style::{
     forget_maximizebox, forget_stale_frame_refresh, maximized_restore_completion_available,

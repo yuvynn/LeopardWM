@@ -2,6 +2,32 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.5.1
+
+### Features
+
+- **The strip overview now respects `background_opacity`.** Values from 0 to 255 tint over the desktop wallpaper, with workspace labels on opaque `backdrop_color` pills. The strip stays opaque by default and in high-contrast mode. Thanks to @vkravets for the contribution. (#279)
+- **A window rule can now make a window smaller than its app allows.** Set `ignore_min_size = true` on a rule, or turn on **Ignore minimum size** in that rule's options in Settings, and tiled windows such as Discord fit their column instead of overflowing it. Parts of some apps may be cut off. Off by default. (#261)
+
+### Fixes
+
+- **Modifier-dragging a slow window now catches up to where you stopped the pointer** instead of staying behind until you move the mouse again or release it.
+- **Settings now flags invalid Drag modifier values with an inline message instead of silently turning the feature off**, keeping the last valid modifier active while other settings still save.
+- **Moving between windows or workspaces in the strip overview no longer makes the dimming flicker for a moment.**
+
+## 0.5.0
+
+### Features
+
+- **Overview now has a strip layout.** Choose **Overview layout** in Settings or set `layout = "strip"` under `[overview]` to zoom the desktop out on the focused monitor with workspaces stacked vertically at their own scroll positions (`skip_empty_workspaces` leaves out empty ones). Arrow keys, focus bindings, digits, and the wheel move real focus right away so Enter and Esc both close where you are; Shift+wheel or horizontal scrolling moves between columns, and `move_window_up` / `move_window_down` take you along. `zoom` and `backdrop_color` configure the strip; `render`, `background_opacity`, and `all_monitors` apply to the grid layout only. Everything outside the active view is dimmed with `backdrop_color`, except in high-contrast mode. When there's room, the strip shows each workspace's number (and configured name) above its top-left corner and emphasizes the current one. Thanks to @ShawnChiu for the contribution. (#264, #267)
+- **Overview can now open on every monitor at once.** Set `all_monitors = true` under `[overview]`, and each monitor shows its own workspaces. Keyboard input goes to one monitor at a time, and closing Overview on any monitor closes it on all of them. Off by default. Thanks to @bberka for the contribution. (#236)
+- **You can now drag a window from anywhere inside it while holding a modifier.** Set `drag_modifier` under `[behavior]`, for example `Win` or `Alt+Shift`, or fill in **Drag modifier** in Settings. Left and right names such as `RWin` work too, and `Alt` means the left Alt key. A click without movement leaves the layout as it was. Off by default. Thanks to @bberka for the contribution. (#233)
+- **Columns can now be sized automatically by active column count per row.** Set `auto_column_width = true` and `auto_column_widths` under `[layout]` (defaults to `[1.0, 0.5, 0.3333333333333333]`). Manually resized columns preserve their row until **Ctrl+Alt+0** (`lwm equalize-widths`) resets it, and when `single_column_full_width = true` is also enabled, a lone active column fills without overwriting its stored width. Thanks to @vkravets for the contribution. (#257)
+
+### Fixes
+
+- **With `mouse_follows_focus` enabled, the pointer now follows the focused tiled window** after column/window moves, expels, and moves to adjacent rows. (#272)
+
 ## 0.4.7
 
 ### Features

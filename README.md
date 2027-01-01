@@ -62,7 +62,7 @@ A few deliberate **non-features**, so you know what you're getting:
 - **PowerToys Shortcut Guide export** — `lwm query hotkeys` lists effective bindings; `lwm export-shortcut-guide` writes a user manifest (stdout, `--output PATH`, or `--install`)
 - Smooth scroll animations with layout transition effects (vsync-locked)
 - Touchpad gestures with configurable swipe actions
-- Drag-and-drop — drag a window onto a column to merge it in; Shift+drag to reorder columns or move a column to another monitor or row. Set `plain_drag_action = "reorder"` under `[behavior]` to swap these gestures.
+- Drag-and-drop — drag a window onto a column to merge it in; Shift+drag to reorder columns or move a column to another monitor or row. Set `plain_drag_action = "reorder"` under `[behavior]` to swap these gestures. Set `drag_modifier` under `[behavior]` (or in Settings → Behavior → Drag modifier, e.g. `"Win"`, `"Alt"`, `"Alt+Shift"`; `"none"` by default) to drag a window from anywhere inside it while holding those modifiers instead of grabbing the title bar. Left and right names such as `RWin` or `LShift` work as they do in hotkeys, `Alt` means the left Alt key, and a Shift required by `drag_modifier` does not flip `plain_drag_action`.
 - **Tabbed columns** — toggle a column between vertical-stack and tab-strip mode (`Ctrl+Alt+T`); only the active tab fills the column rect, the rest sit in a clickable strip above
 - **Scratchpad** — stash the focused window out of the layout (`Ctrl+Alt+Shift+S`) and summon it back as a floating, centered overlay on demand (`Ctrl+Alt+S`); stash it again to release it back to tiling
 - **Sticky windows** — pin a window (`Ctrl+Alt+Y`) so it follows you across workspaces, keeping its current mode: a tiled window stays tiled (a column you can cycle to), a floating window stays a floating overlay
@@ -165,6 +165,29 @@ Start the daemon:
 ```
 
 A default config is created automatically at `%APPDATA%\leopardwm\config\config.toml`. Customize via the tray icon → Settings, or edit the file directly.
+
+To automatically size columns per row, set `auto_column_width = true` and
+`auto_column_widths = [1.0, 0.5, 0.3333333333333333]` under `[layout]`.
+The three fractions apply to one, two, or three or more active columns.
+Set `center_columns = "single"` to center a single column. Widths
+are recalculated when the row composition or viewport changes while all active
+columns use automatic widths. A manually resized active column preserves the
+row's arrangement; newly opened columns use the configured default width.
+Use **Ctrl+Alt+0** (`lwm equalize-widths`) to clear manual widths in the focused
+row and reapply automatic widths. With automatic sizing disabled, the command
+keeps its usual equalization behavior. Floating and minimized-only windows do
+not count as active columns. When `single_column_full_width = true` is also
+enabled, a row's lone active column fills the viewport without overwriting its
+stored width—even when the first `auto_column_widths` fraction is less than
+`1.0`—unless it is explicitly resized while alone. With multiple active
+columns, automatic sizing still applies while respecting manual widths, and
+**Ctrl+Alt+0** (`lwm equalize-widths`) clears both the manual width state and
+the single-column fill pause in the focused row.
+
+A `window_rules` `column_width` applied to a new standalone column also takes
+priority over automatic sizing until the row is reset. When a window joins an
+existing stack, the stack keeps its current width and width policy. Automatic
+re-admission still prefers a remembered width over the initial rule width.
 
 By default, resizing a tiled window with the mouse snaps to width and height presets. Set `mouse_resize = "free"` under `[layout]`, or choose Free under Settings → Layout → Mouse resize, to keep the dragged size instead.
 
@@ -409,7 +432,16 @@ To edit or add a catalog, see [Translating LeopardWM](CONTRIBUTING.md#translatin
 
 ### Layout options
 
-**Overview background tint** — set `[overview] background_opacity = 120` to adjust the backdrop tint from 0 (least tint) to 255 (most tint). Without blur, 0 still keeps a minimal dim so the backdrop stays clickable. Omit the setting to keep the original defaults. Reload the config and reopen the overview to apply a change. Acrylic transparency requires Windows transparency effects to be enabled; the appearance also depends on Windows' backdrop rendering.
+**Overview background tint** — set `[overview] background_opacity = 120` to adjust the backdrop tint from 0 (least tint) to 255 (most tint). In the grid layout without blur, 0 still keeps a minimal dim so the backdrop stays clickable. In the strip layout, this blends the background tint over the desktop wallpaper around the workspaces: 0 adds no background tint and 255 shows the solid tint; the area outside the current view stays dimmed with `backdrop_color`, and window previews, labels, and borders keep their opacity. High-contrast mode retains the opaque strip background. Omit the setting to keep the original defaults. Reload the config to update an open strip; reopen the grid overview to apply a change. Acrylic transparency requires Windows transparency effects to be enabled; the appearance also depends on Windows' backdrop rendering. Set `[overview] all_monitors = true` to show the overview on every connected monitor simultaneously (each displaying its own non-empty workspaces) instead of only the focused monitor.
+
+**Overview layout** — choose **Settings → Behavior → Overview layout**, or set `layout = "strip"` under `[overview]`, to zoom the whole desktop out instead of opening the map (`"grid"`, the default). The strip stacks all nine workspaces vertically, each at its own scroll position, or leaves out the empty ones, except the one you are on, when `skip_empty_workspaces` is on. In the strip, the arrow keys, your configured focus bindings, digits and the wheel move the real focus right away, so Enter and Esc both close it where you are. Shift+wheel or horizontal scrolling moves between columns, and your configured `move_window_up` / `move_window_down` bindings take you along to the other workspace. `zoom` and `backdrop_color` only affect the strip; `render` and `all_monitors` only affect the grid. `background_opacity` affects both layouts. Everything outside the active view is dimmed with `backdrop_color`, except in high-contrast mode. When there's room, the strip shows each workspace's number (and configured name) above its top-left corner and emphasizes the current one. Saving Settings or reloading the config updates an open strip; changing the layout takes effect on the next open.
+
+```toml
+[overview]
+layout = "strip"
+zoom = 0.5                 # size of a workspace, 0.1 to 0.75
+backdrop_color = "262626"  # color around the workspaces, without the #
+```
 
 **Settings → Layout → Center columns**, or `[layout] center_columns`, chooses `"off"` (default), `"single"` (center the only active column when it fits), or `"fit"` (center each row's active columns together while they fit). This applies with every `centering_mode` and `center_past_edges` setting; minimized-only columns and floating windows do not count. With `center_past_edges` enabled, edge alignment can also scroll past the strip ends. In fit mode, aligning left or right temporarily releases centering until the row layout changes. The legacy `center_single_column` key is still read, but `center_columns` takes precedence when both are present.
 
@@ -465,7 +497,7 @@ Set `skip_empty_workspaces = true` under `[behavior]` or enable **Settings → B
 
 `workspace_last` (Ctrl+Alt+backtick or `lwm workspace-last`) toggles back to the previously active workspace on the focused monitor, including empty workspaces. Each monitor has its own history, which starts empty when the daemon starts. The default binding uses the `VK_OEM_3` virtual key, so its physical key can differ on non-US keyboard layouts.
 
-Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
+Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), the grid overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
 
 Set `follow_window_to_workspace = true` under `[behavior]` or enable **Settings → Behavior → Follow moved windows** (off by default) to switch to the destination and keep focus on a window moved to another workspace. This also applies to moves at a workspace edge, but not overview drag.
 
@@ -750,6 +782,18 @@ action = "ignore"
 Both optional limits use the outer window size in logical pixels, the same units as rule `width` and `height`. At 100% display scaling, these equal the window's pixel dimensions. At 150%, a 600 × 450 pixel window counts as 400 × 300 logical pixels.
 
 Limits are ANDed with the class, title, and executable conditions; size alone cannot match a window. Rules are first-match-wins, so put the size rule above broader rules for the same app. Size conditions apply on admission: an ignored small window is re-evaluated if it grows or its title changes, but a managed window is never dropped for shrinking. Edit **Max width** and **Max height** in a rule's **Options** menu in Settings. Leaving both blank preserves existing matching behavior.
+
+## Ignore an App's Minimum Size
+
+Some apps refuse to get narrower or shorter than a size they choose, so their window overflows its column. Set `ignore_min_size = true` in a window rule to size matching windows to the column anyway:
+
+```toml
+[[window_rules]]
+match_executable = "Discord.exe"
+ignore_min_size = true
+```
+
+This applies to tiled windows only (floating windows, fullscreen windows and maximized columns keep the app's minimum), and any matching rule turns it on. A rule with `match_max_width` or `match_max_height` does not, because those apply only when a window opens. Parts of some apps may be cut off at small sizes. In Settings, the toggle is **Ignore minimum size** in a rule's **Options** menu under **Window rules**.
 
 ## Focus Border Corners
 

@@ -143,6 +143,12 @@ focus_follows_mouse = false
 # Plain drag merges a window (default) or reorders its column. Shift drag
 # does the opposite, including moves across monitors or rows.
 # plain_drag_action = "merge" # "merge" or "reorder"
+# Hold these keys and drag with the left mouse button anywhere inside a window
+# to move it (niri-style), instead of grabbing the title bar. Examples:
+# "Win", "Alt", "Alt+Shift". Exactly these modifiers must be held. "none" disables.
+# One-sided names ("LCtrl", "RAlt", "RWin", ...) work too; "Alt" means left Alt,
+# and a Shift required by it does not flip plain_drag_action.
+# drag_modifier = "none"
 
 # Taskbar buttons: "hide_offscreen" (default, hide inactive workspaces and
 # scrolled-offscreen windows), "hide_inactive_workspaces" (keep every button
@@ -159,6 +165,7 @@ focus_follows_mouse = false
 # Skip empty workspaces for prev/next and edge-wrap focus on this monitor.
 # Tiled, floating and minimized windows count; sticky windows do not.
 # No other occupied workspace means no change. Window moves are unaffected.
+# The strip overview leaves them out as well.
 # skip_empty_workspaces = false
 
 # Switch to the destination workspace when moving the focused window.
@@ -177,8 +184,8 @@ focus_follows_mouse = false
 # Floating move and keyboard or wheel nudge distance in logical pixels (1-1000).
 # move_step = 50
 
-# Warp the mouse cursor onto the focused window after a focus-navigation command
-# (the inverse of focus_follows_mouse). Default false.
+# Warp the mouse cursor onto the focused window after focus-navigation or tiled
+# move commands (the inverse of focus_follows_mouse). Default false.
 # mouse_follows_focus = false
 
 # When a window is fullscreen, carry fullscreen to the next focused window
@@ -228,21 +235,34 @@ easing = "ease_out"
 reduce_motion_on_battery = true
 
 [overview]
-# Workspace overview card bodies: "live" (default) shows DWM window
-# previews (last frame for windows on hidden workspaces); "snapshot"
+# Overview layout: "grid" (default) shows each workspace as a row of cards;
+# "strip" zooms the desktop out, with workspaces stacked vertically and each
+# at its own scroll position. Takes effect on next open.
+# layout = "grid"
+# Workspace overview card bodies (grid layout): "live" (default) shows DWM
+# window previews (last frame for windows on hidden workspaces); "snapshot"
 # shows a frame captured right before each window left the screen
 # (icon until one exists); "placeholder" keeps the static app-icon
 # bodies.
 # render = "live"
-# Background tint opacity: 0 (least tint) to 255 (most tint).
-# Omit to retain each backdrop mode's default. Takes effect on next open.
+# Background tint opacity: 0 (transparent) to 255 (opaque). Omit to retain
+# the grid backdrop mode's default or the strip's opaque background.
+# Strip tint blends over the desktop wallpaper: 0 adds no background tint,
+# and the area outside the current view stays dimmed with backdrop_color.
+# Strip previews stay opaque; strip changes apply on config reload.
+# Grid changes take effect on next open.
 # Windows transparency effects must be enabled for acrylic translucency.
 # background_opacity = 120
+# Workspace size relative to the work area (strip layout), 0.1 to 0.75.
+# zoom = 0.5
+# Color around and between the workspaces (strip layout), as 6 hex digits
+# without a leading hash.
+# backdrop_color = "262626"
 
 [workspaces]
-# Optional display names for workspaces 1-9, by position. Shown in
-# `lwm query workspace` and pushed to bars over IPC. Leave an entry empty
-# ("") to keep that workspace's number. Omit the list to name nothing.
+# Optional display names for workspaces 1-9, by position. Shown in the
+# Overview, `lwm query workspace`, and pushed to bars over IPC. Leave an entry
+# empty ("") to keep that workspace's number. Omit the list to name nothing.
 # names = ["web", "code", "chat", "media"]
 
 [glazewm_compat]
@@ -306,6 +326,13 @@ corner_style = "square"
 # [[window_rules]]
 # match_executable = "slack.exe"
 # sticky = true
+
+# Let a tiled window get smaller than the minimum size its app asks for, so it
+# fits its column. Any matching rule turns this on. Parts of some apps may be
+# cut off.
+# [[window_rules]]
+# match_executable = "Discord.exe"
+# ignore_min_size = true
 "#
     )
 }

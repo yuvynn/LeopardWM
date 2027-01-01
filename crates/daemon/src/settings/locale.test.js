@@ -155,7 +155,7 @@ function ruleFixture(source, rule = {}) {
   const shell = { addEventListener() {}, querySelectorAll: () => [], classList: { contains: () => false } };
   const row = {
     querySelectorAll: () => [],
-    querySelector: selector => fields[selector] || (['.rule-opts-btn', '.rule-opts-pop', '.rule-maximized', '.rule-sticky'].includes(selector)
+    querySelector: selector => fields[selector] || (['.rule-opts-btn', '.rule-opts-pop', '.rule-maximized', '.rule-sticky', '.rule-ignore-min-size'].includes(selector)
       ? shell : null)
   };
   const doc = {
@@ -178,6 +178,8 @@ function ruleFixture(source, rule = {}) {
   }
   fields['.rule-workspace'] = { dataset: { value: '' } };
   fields['.rule-opts-summary'] = {};
+  fields['.rule-ignore-min-size'] = eventElement();
+  if (row.innerHTML.includes('menu-toggle rule-ignore-min-size checked"')) fields['.rule-ignore-min-size'].classList.add('checked');
   doc.querySelectorAll = selector => selector === '#rules-body tr' ? [row] : [];
   return { ctx, row, fields };
 }
@@ -224,6 +226,18 @@ assert.equal(sizeRule.match_max_height, 300);
 sizeFixture.fields['.rule-exe'].value = '';
 assert.deepEqual(savedRules(), []);
 
+const minSizeRule = { match_executable: 'Discord.exe', action: 'tile', ignore_min_size: true };
+const minSize = ruleFixture(script, minSizeRule);
+const savedMinSize = () => JSON.parse(JSON.stringify(minSize.ctx.readRules()));
+assert.deepEqual(savedMinSize(), [minSizeRule]);
+for (const [strings, label] of [[english, 'Ignore minimum size'], [chinese, '忽略最小尺寸']]) {
+  minSize.ctx.localeStrings = strings;
+  minSize.ctx.updateRuleSummary(minSize.row);
+  assert.equal(minSize.fields['.rule-opts-summary'].textContent, label);
+}
+minSize.fields['.rule-ignore-min-size'].classList.remove('checked');
+assert.deepEqual(savedMinSize(), [{ match_executable: 'Discord.exe', action: 'tile' }]);
+
 function eventElement() {
   const listeners = {};
   const classes = new Set();
@@ -234,6 +248,7 @@ function eventElement() {
       contains: name => classes.has(name)
     },
     setAttribute() {}, getAttribute() { return null; }, removeAttribute() {}, closest() { return null; },
+    setCustomValidity() {},
     addEventListener(name, callback) { (listeners[name] ||= []).push(callback); },
     emit(name, event = {}) {
       for (const callback of listeners[name] || []) callback({ target: this, stopPropagation() {}, ...event });
@@ -524,6 +539,7 @@ assert.equal(scrollSettings.saves.at(-1).config.hotkeys.scroll_modifier, 'Ctrl+A
 
 const dragSettings = commandFixture({ saving: true });
 dragSettings.addCombo('cb-behavior-plain_drag_action', 'merge');
+dragSettings.fields['behavior-drag_modifier'] = eventElement();
 const dragDocument = dragSettings.ctx.document;
 const originalGetElement = dragDocument.getElementById;
 const initFields = {};
@@ -536,10 +552,15 @@ dragSettings.ctx.renderFailedHotkeys = () => {};
 dragSettings.ctx.updateScrollLabels = () => {};
 dragSettings.ctx.syncAnimationPreset = () => {};
 dragSettings.ctx.init({ layout: { width_presets: [], height_presets: [] }, appearance: {},
-  behavior: { plain_drag_action: 'reorder' }, gestures: {}, snap_hints: {} });
+  behavior: { plain_drag_action: 'reorder', drag_modifier: 'Win' }, gestures: {}, snap_hints: {} });
 dragSettings.ctx.autoSave(0);
 dragSettings.flush();
 assert.equal(dragSettings.saves.at(-1).config.behavior.plain_drag_action, 'reorder');
+assert.equal(dragSettings.saves.at(-1).config.behavior.drag_modifier, 'Win');
+dragSettings.fields['behavior-drag_modifier'].value = '';
+dragSettings.ctx.autoSave(0);
+dragSettings.flush();
+assert.equal(dragSettings.saves.at(-1).config.behavior.drag_modifier, 'none');
 
 const shortcuts = commandFixture({ saving: true });
 shortcuts.ctx.configSnapshot.glazewm_compat = { port: 17000 };
