@@ -40509,3 +40509,127 @@ fn test_niri_commands_and_spring_config_validation() {
         IpcResponse::Ok
     );
 }
+
+#[test]
+fn test_fullscreen_folder_path_matching_and_validation() {
+    use config::{normalize_windows_folder_path, path_matches_any_folder, path_matches_folder};
+
+    assert_eq!(
+        normalize_windows_folder_path(r#"  "D:/Games/Steam/"  "#).as_deref(),
+        Some(r"d:\games\steam")
+    );
+    assert_eq!(
+        normalize_windows_folder_path(r"\\?\D:\Games\").as_deref(),
+        Some(r"d:\games")
+    );
+    assert_eq!(
+        normalize_windows_folder_path(r"\\?\UNC\nas\Games\").as_deref(),
+        Some(r"\\nas\games")
+    );
+    assert_eq!(normalize_windows_folder_path(r"D:\").as_deref(), Some(r"d:\"));
+    assert_eq!(normalize_windows_folder_path("   "), None);
+
+    // Matches direct children and deeply nested subfolders case-insensitively.
+    assert!(path_matches_folder(
+        r"D:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
+        r"d:\games"
+    ));
+    assert!(path_matches_folder(
+        r"\\?\D:\Games\Hades\Hades.exe",
+        r"D:/Games/"
+    ));
+    assert!(path_matches_folder(r"D:\Game.exe", r"D:\"));
+
+    // Must respect folder component boundaries (no prefix trap).
+    assert!(!path_matches_folder(r"D:\GamesBackup\tool.exe", r"D:\Games"));
+    assert!(!path_matches_folder(r"D:\Games", r"D:\Games"));
+    assert!(!path_matches_folder(r"C:\Windows\notepad.exe", r"D:\Games"));
+
+    let folders = vec![
+        r"D:\Games".to_string(),
+        r"C:\Program Files (x86)\Steam\steamapps\common".to_string(),
+    ];
+    assert!(path_matches_any_folder(
+        r"C:\Program Files (x86)\Steam\steamapps\common\Hollow Knight\hollow_knight.exe",
+        &folders
+    ));
+    assert!(!path_matches_any_folder(
+        r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        &folders
+    ));
+
+    // Config validation trims quotes, removes blanks with warning, and deduplicates.
+    let mut cfg = test_config();
+    cfg.behavior.fullscreen_folders = vec![
+        r#"  "D:\Games\"  "#.to_string(),
+        "   ".to_string(),
+        r"d:/games".to_string(),
+        r"E:\Epic Games".to_string(),
+    ];
+    let warnings = cfg.validate();
+    assert!(warnings
+        .iter()
+        .any(|w| w.field == "behavior.fullscreen_folders"));
+    assert_eq!(
+        cfg.behavior.fullscreen_folders,
+        vec![r"D:\Games\".to_string(), r"E:\Epic Games".to_string()]
+    );
+}
+
+#[test]
+fn test_fullscreen_folders_open_detected_games_fullscreen_on_admission() {
+    use leopardwm_platform_win32::WindowInfo;
+
+    let mut cfg = test_config();
+    cfg.behavior.fullscreen_folders = vec![r"D:\Games".to_string()];
+    let mut state = AppState::new_with_config(cfg, test_monitors());
+    state.paused = true;
+
+    // PID 1001: windowed game inside D:\Games -> opens in workspace fullscreen.
+    // PID 1002: ordinary app outside D:\Games -> opens normally tiled.
+    // PID 1003: native borderless fullscreen game inside D:\Games (1920x1080) -> tracked as application_fullscreen.
+    state.injected_process_paths = Some(HashMap::from([
+        (1001, r"D:\Games\Hades\x64\Hades.exe".to_string()),
+        (1002, r"C:\Windows\System32\notepad.exe".to_string()),
+        (1003, r"D:\Games\Cyberpunk\bin\x64\Cyberpunk2077.exe".to_string()),
+    ]));
+    state.injected_enumerated_windows = Some(vec![
+        WindowInfo {
+            hwnd: 5001,
+            title: "Hades".to_string(),
+            class_name: "GameWindow".to_string(),
+            process_id: 1001,
+            rect: Rect::new(100, 100, 1280, 720),
+            visible: true,
+        },
+        WindowInfo {
+            hwnd: 5002,
+            title: "Notepad".to_string(),
+            class_name: "Notepad".to_string(),
+            process_id: 1002,
+            rect: Rect::new(200, 200, 800, 600),
+            visible: true,
+        },
+    ]);
+
+    let added = state.enumerate_and_add_windows().unwrap();
+    assert_eq!(added, 2);
+    let ws = state.focused_workspace().unwrap();
+    assert_eq!(ws.fullscreen_window_id(), Some(5001));
+    assert!(!state.is_application_fullscreen(5001));
+    assert!(!state.is_application_fullscreen(5002));
+
+    // Native monitor-sized game in D:\Games is tracked in application_fullscreen
+    // so LeopardWM preserves its full 1920x1080 rect (covering the taskbar).
+    state.injected_enumerated_windows = Some(vec![WindowInfo {
+        hwnd: 5003,
+        title: "Cyberpunk 2077".to_string(),
+        class_name: "CyberpunkWindow".to_string(),
+        process_id: 1003,
+        rect: Rect::new(0, 0, 1920, 1080),
+        visible: true,
+    }]);
+    let added2 = state.enumerate_and_add_windows().unwrap();
+    assert_eq!(added2, 1);
+    assert!(state.is_application_fullscreen(5003));
+}

@@ -101,10 +101,12 @@ const WM_SETTINGS_PUSH_HEALTH: u32 = WM_APP + 6;
 const WM_SETTINGS_PUSH_SNAPSHOT: u32 = WM_APP + 7;
 const WM_SETTINGS_SAVE_RESULT: u32 = WM_APP + 10;
 const WM_SETTINGS_FINISH_CLOSE: u32 = WM_APP + 11;
+const WM_SETTINGS_FOLDER_PICKED: u32 = WM_APP + 12;
 const WM_SETTINGS_LIST_DIAGNOSTICS: u32 = WM_APP + 8;
 static SETTINGS_WINDOW: Mutex<Option<isize>> = Mutex::new(None);
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_SAVE_RESULT: Mutex<Option<(u64, bool)>> = Mutex::new(None);
+static PENDING_PICKED_FOLDER: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_HEALTH: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SNAPSHOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static REPORT_DRAFT: Mutex<Option<super::issue_report::IssueReport>> = Mutex::new(None);
@@ -917,6 +919,37 @@ fn handle_ipc(body: &str, event_tx: &mpsc::Sender<SettingsEvent>, hwnd: HWND) {
                 ),
             }
         }
+        "pick_fullscreen_folder" => {
+            let owner_raw = hwnd.0 as isize;
+            if let Err(error) = std::thread::Builder::new()
+                .name("settings-folder-picker".into())
+                .spawn(move || {
+                    if let Some(folder) =
+                        leopardwm_platform_win32::shell::pick_folder(Some(owner_raw))
+                    {
+                        if let Ok(mut slot) = PENDING_PICKED_FOLDER.lock() {
+                            *slot = Some(folder);
+                        }
+                        unsafe {
+                            let target = HWND(owner_raw as *mut std::ffi::c_void);
+                            if IsWindow(Some(target)).as_bool() {
+                                let _ = PostMessageW(
+                                    Some(target),
+                                    WM_SETTINGS_FOLDER_PICKED,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                })
+            {
+                warn!(
+                    "Settings: failed to spawn folder picker thread: {}",
+                    log_text::text(error)
+                );
+            }
+        }
         "open_url" => {
             let Some(url) = msg.get("url").and_then(|v| v.as_str()) else {
                 warn!("Settings IPC: rejected open_url with missing or non-string 'url'");
@@ -975,7 +1008,8 @@ unsafe extern "system" fn wndproc(
         | WM_SETTINGS_PUSH_HEALTH
         | WM_SETTINGS_PUSH_SNAPSHOT
         | WM_SETTINGS_LIST_DIAGNOSTICS
-        | WM_SETTINGS_SAVE_RESULT => {
+        | WM_SETTINGS_SAVE_RESULT
+        | WM_SETTINGS_FOLDER_PICKED => {
             let webview = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const wry::WebView;
             if let Some(webview) = webview.as_ref() {
                 match message {
@@ -1026,6 +1060,19 @@ unsafe extern "system" fn wndproc(
                         };
                         let _ = webview
                             .evaluate_script(&format!("window.lwmReceiveDiagnostics({listing})"));
+                    }
+                    WM_SETTINGS_FOLDER_PICKED => {
+                        if let Some(folder) = PENDING_PICKED_FOLDER
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.take())
+                        {
+                            if let Ok(json) = serde_json::to_string(&folder) {
+                                let _ = webview.evaluate_script(&format!(
+                                    "if (typeof window.lwmReceivePickedFolder === 'function') window.lwmReceivePickedFolder({json});"
+                                ));
+                            }
+                        }
                     }
                     _ => unreachable!(),
                 }

@@ -1418,6 +1418,7 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn admit_window_after_replaced_departure(
         &mut self,
         hwnd: u64,
@@ -1577,10 +1578,25 @@ impl AppState {
                 self.ensure_workspace_exists(monitor_id, target_idx);
             }
 
+            let folder_fullscreen = self.should_open_fullscreen_from_folder(win_info.process_id);
+            let native_app_fullscreen = folder_fullscreen
+                .then(|| {
+                    detect_application_fullscreen(
+                        self.monitors.values(),
+                        Some(win_info.rect),
+                        None,
+                        is_maximized(hwnd),
+                    )
+                })
+                .flatten();
+
             // Snapshot before structural change for tiled window
-            // animation. A background open doesn't change the active
-            // layout, so no transition is needed.
-            let snapshot = if action == config::WindowAction::Tile && !opens_in_background {
+            // animation. A background open or fullscreen-folder launch doesn't
+            // need a tiled slide-in transition.
+            let snapshot = if action == config::WindowAction::Tile
+                && !opens_in_background
+                && !folder_fullscreen
+            {
                 Some(self.snapshot_layout())
             } else {
                 None
@@ -1653,15 +1669,27 @@ impl AppState {
                 };
 
                 if let Some(skip_reveal) = added {
+                    if folder_fullscreen && recreated_slot.is_none() {
+                        if let Some(app_fs) = native_app_fullscreen {
+                            self.application_fullscreen.insert(hwnd, app_fs);
+                        } else {
+                            workspace.toggle_fullscreen_window(hwnd);
+                        }
+                    }
                     let now = std::time::Instant::now();
                     self.window_managed_at.insert(hwnd, now);
                     info!(
-                        "Window created: {} ({}) - added to monitor {} workspace {} as {:?}",
+                        "Window created: {} ({}) - added to monitor {} workspace {} as {:?}{}",
                         log_text::title(&win_info.title),
                         log_text::name(&win_info.class_name),
                         monitor_id,
                         target_idx + 1,
-                        action
+                        action,
+                        if folder_fullscreen {
+                            " [fullscreen folder]"
+                        } else {
+                            ""
+                        }
                     );
                     // A floating sticky pins to overlay every workspace; a tiled
                     // one stays tiled and follows as a column on each switch.
@@ -1745,6 +1773,9 @@ impl AppState {
                         kind,
                         opens_in_background,
                     );
+                    if folder_fullscreen && recreated_slot.is_none() && !opens_in_background {
+                        self.hide_border();
+                    }
                     if rule_switch
                         && opens_in_background
                         && recreated_slot.is_none()

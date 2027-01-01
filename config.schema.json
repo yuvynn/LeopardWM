@@ -292,6 +292,14 @@
           "default": false,
           "type": "boolean"
         },
+        "fullscreen_folders": {
+          "default": [],
+          "description": "Folders containing applications or games that should automatically open\nfullscreen when started. Matches executables inside each folder and its\nsubfolders (case-insensitively on Windows).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "fullscreen_follows_focus": {
           "default": true,
           "description": "When a window is fullscreen, carry fullscreen to the newly focused\nwindow on a focus command (monocle mode) instead of dropping back to the\ntiled layout. On by default. Turn off so fullscreen only ever affects\nthe one window it was toggled on.",
@@ -1622,6 +1630,7 @@
         "focus_new_windows": true,
         "focus_wrap": false,
         "follow_window_to_workspace": false,
+        "fullscreen_folders": [],
         "fullscreen_follows_focus": true,
         "keep_awake": false,
         "log_level": "info",

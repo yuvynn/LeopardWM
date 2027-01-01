@@ -1050,10 +1050,94 @@ pub struct BehaviorConfig {
     /// Default: false (no-op, current behavior).
     #[serde(default = "default_false")]
     pub move_window_across_rows: bool,
+
+    /// Folders containing applications or games that should automatically open
+    /// fullscreen when started. Matches executables inside each folder and its
+    /// subfolders (case-insensitively on Windows).
+    #[serde(default)]
+    pub fullscreen_folders: Vec<String>,
 }
 
 fn default_move_step() -> i32 {
     50
+}
+
+/// Normalize a Windows filesystem path for case-insensitive folder prefix matching.
+///
+/// Trims whitespace and surrounding quotes, normalizes `/` to `\`, strips `\\?\`
+/// extended-length prefixes (mapping `\\?\UNC\` to `\\`), collapses duplicate
+/// separators, and strips trailing `\` except on drive roots (e.g., `d:\`).
+pub fn normalize_windows_folder_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut s = trimmed.replace('/', "\\");
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+
+    let is_unc = s.starts_with(r"\\");
+    let mut collapsed = String::with_capacity(s.len());
+    if is_unc {
+        collapsed.push_str(r"\\");
+    }
+    let body = if is_unc { s.trim_start_matches('\\') } else { &s };
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                collapsed.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+
+    // Preserve a Windows drive root like `d:\`, otherwise strip trailing separators.
+    let is_drive_root = |p: &str| {
+        let bytes = p.as_bytes();
+        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+    };
+    while collapsed.ends_with('\\') && !is_drive_root(&collapsed) {
+        collapsed.pop();
+    }
+    if collapsed.is_empty() || collapsed == r"\\" || collapsed == r"\" {
+        return None;
+    }
+    Some(collapsed.to_lowercase())
+}
+
+/// Returns `true` when `exe_path` resides directly inside `folder` or any of its
+/// subdirectories, using Windows case-insensitive component-boundary matching.
+pub fn path_matches_folder(exe_path: &str, folder: &str) -> bool {
+    let (Some(exe), Some(dir)) = (
+        normalize_windows_folder_path(exe_path),
+        normalize_windows_folder_path(folder),
+    ) else {
+        return false;
+    };
+    if dir.ends_with('\\') {
+        exe.starts_with(&dir) && exe.len() > dir.len()
+    } else {
+        exe.starts_with(&dir)
+            && exe.as_bytes().get(dir.len()) == Some(&b'\\')
+            && exe.len() > dir.len() + 1
+    }
+}
+
+/// Returns `true` if `exe_path` resides inside any configured folder.
+pub fn path_matches_any_folder(exe_path: &str, folders: &[String]) -> bool {
+    folders
+        .iter()
+        .any(|folder| path_matches_folder(exe_path, folder))
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1140,6 +1224,7 @@ impl Default for BehaviorConfig {
             move_crosses_monitors: false,
             move_step: default_move_step(),
             move_window_across_rows: false,
+            fullscreen_folders: Vec::new(),
         }
     }
 }
@@ -2022,6 +2107,29 @@ impl Config {
                     ),
                 });
             }
+        }
+
+        if !self.behavior.fullscreen_folders.is_empty() {
+            let mut cleaned = Vec::with_capacity(self.behavior.fullscreen_folders.len());
+            let mut seen = HashSet::new();
+            let mut dropped_empty = 0usize;
+            for raw in self.behavior.fullscreen_folders.drain(..) {
+                let trimmed = raw.trim().trim_matches('"').trim();
+                let Some(norm) = normalize_windows_folder_path(trimmed) else {
+                    dropped_empty += 1;
+                    continue;
+                };
+                if seen.insert(norm) {
+                    cleaned.push(trimmed.to_string());
+                }
+            }
+            if dropped_empty > 0 {
+                warnings.push(ConfigWarning {
+                    field: "behavior.fullscreen_folders".to_string(),
+                    message: format!("Ignored {} empty fullscreen folder entry(s)", dropped_empty),
+                });
+            }
+            self.behavior.fullscreen_folders = cleaned;
         }
 
         for (field, val, min, max, fallback) in [

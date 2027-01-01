@@ -4,8 +4,15 @@ use std::os::windows::ffi::OsStrExt;
 
 use anyhow::{bail, Result};
 use windows::core::{w, PCWSTR};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const SE_ERR_NOASSOC: isize = 31;
@@ -123,6 +130,37 @@ fn target_to_wide(target: &OsStr) -> Result<Vec<u16>> {
         );
     }
     Ok(target_wide.into_iter().chain(std::iter::once(0)).collect())
+}
+
+/// Open a native Windows folder picker dialog on the calling STA thread and
+/// return the selected filesystem folder path, or `None` if cancelled/failed.
+pub fn pick_folder(owner_hwnd: Option<isize>) -> Option<String> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let result = pick_folder_com(owner_hwnd);
+    if hr.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+fn pick_folder_com(owner_hwnd: Option<isize>) -> Option<String> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .ok()?;
+        let owner = owner_hwnd
+            .filter(|&raw| raw != 0)
+            .map(|raw| HWND(raw as *mut std::ffi::c_void));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let raw_path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = raw_path.to_string().ok();
+        CoTaskMemFree(Some(raw_path.0 as *const std::ffi::c_void));
+        path
+    }
 }
 
 #[cfg(test)]

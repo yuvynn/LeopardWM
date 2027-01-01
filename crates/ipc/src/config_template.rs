@@ -199,6 +199,10 @@ focus_follows_mouse = false
 # only affects the one window it was toggled on. Default true.
 # fullscreen_follows_focus = true
 
+# Folders containing games or apps that should automatically open fullscreen
+# when started (matches executables in each folder and all subfolders).
+# fullscreen_folders = ["D:\\Games", "C:\\Program Files (x86)\\Steam\\steamapps\\common"]
+
 [hotkeys]
 {hotkeys}
 [gestures]

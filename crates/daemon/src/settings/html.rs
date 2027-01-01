@@ -1501,6 +1501,18 @@ input[type="range"]::-webkit-slider-thumb {
           </table>
         </div>
         <div class="table-actions"><button class="btn btn-sm" onclick="addRuleRow({})" data-i18n="settings.text.add_rule"></button></div>
+        <h3 class="section-subtitle" data-i18n="settings.behavior.fullscreen_folders.label"></h3>
+        <p class="section-desc" data-i18n="settings.behavior.fullscreen_folders.description"></p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th data-i18n="settings.text.folder_path"></th><th style="width:36px"></th></tr></thead>
+            <tbody id="fullscreen-folders-body"></tbody>
+          </table>
+        </div>
+        <div class="table-actions">
+          <button class="btn btn-sm" type="button" onclick="pickFullscreenFolder()" data-i18n="settings.text.browse_folder"></button>
+          <button class="btn btn-sm" type="button" onclick="addFullscreenFolderRow('')" data-i18n="settings.text.add_folder"></button>
+        </div>
       </div>
 
       <!-- Gestures -->
@@ -2177,6 +2189,13 @@ function init(cfg) {
 
   document.getElementById('rules-body').innerHTML = '';
   if (cfg.window_rules) { cfg.window_rules.forEach(function(r) { addRuleRow(r); }); }
+  var foldersBody = document.getElementById('fullscreen-folders-body');
+  if (foldersBody) {
+    foldersBody.innerHTML = '';
+    if (cfg.behavior && Array.isArray(cfg.behavior.fullscreen_folders)) {
+      cfg.behavior.fullscreen_folders.forEach(function(folder) { addFullscreenFolderRow(folder); });
+    }
+  }
 
   setChecked('gestures-enabled', cfg.gestures.enabled);
   setChecked('gestures-wheel_swipes', cfg.gestures.wheel_swipes !== false);
@@ -3060,6 +3079,50 @@ function readWorkspaceRows(splitReads) {
   return rows;
 }
 
+function addFullscreenFolderRow(folderPath) {
+  var tbody = document.getElementById('fullscreen-folders-body');
+  if (!tbody || typeof tbody.appendChild !== 'function') return;
+  var tr = document.createElement('tr');
+  tr.innerHTML =
+    '<td><input type="text" class="fullscreen-folder-path" value="' + escAttr(folderPath || '') + '" placeholder="D:\\Games"></td>' +
+    '<td><button class="row-delete" type="button" onclick="this.closest(\'tr\').remove();autoSave(0)">' + deleteIcon + '</button></td>';
+  tbody.appendChild(tr);
+  wrapAllInputs(tr);
+  tr.querySelectorAll('input').forEach(function(el) {
+    el.addEventListener('input', function() { autoSave(500); });
+  });
+}
+
+function readFullscreenFolders() {
+  var folders = [];
+  var list = document.querySelectorAll ? document.querySelectorAll('#fullscreen-folders-body tr') : [];
+  list.forEach(function(tr) {
+    var input = tr.querySelector('.fullscreen-folder-path');
+    if (!input) return;
+    var path = String(input.value || '').trim();
+    if (path) folders.push(path);
+  });
+  return folders;
+}
+
+function pickFullscreenFolder() {
+  if (typeof window !== 'undefined' && window.ipc && window.ipc.postMessage) {
+    window.ipc.postMessage(JSON.stringify({ action: 'pick_fullscreen_folder' }));
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.lwmReceivePickedFolder = function(folderPath) {
+    var cleaned = String(folderPath || '').trim();
+    if (!cleaned) return;
+    var existing = readFullscreenFolders().map(function(p) { return p.toLowerCase(); });
+    if (existing.indexOf(cleaned.toLowerCase()) === -1) {
+      addFullscreenFolderRow(cleaned);
+      autoSave(0);
+    }
+  };
+}
+
 function escAttr(s) { return escHtml(s || ''); }
 
 function readConfig(splitReads) {
@@ -3132,7 +3195,8 @@ function readConfig(splitReads) {
       tab_close_action: cbVal('cb-behavior-tab_close_action'),
       new_window_placement: cbVal('cb-behavior-new_window_placement'),
       plain_drag_action: cbVal('cb-behavior-plain_drag_action'),
-      drag_modifier: readDragModifier()
+      drag_modifier: readDragModifier(),
+      fullscreen_folders: typeof readFullscreenFolders === 'function' ? readFullscreenFolders() : []
     },
     hotkeys: Object.assign(readHotkeys(), {
       scroll_modifier: readScrollModifier(),

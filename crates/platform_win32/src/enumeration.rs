@@ -9,15 +9,17 @@ use crate::event_hooks::{
 use crate::types::{MonitorId, MonitorInfo, Win32Error, WindowInfo};
 use leopardwm_core_layout::{Rect, WindowId};
 use std::ffi::c_void;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, TRUE};
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
     DISPLAY_DEVICE_ACTIVE, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::System::ProcessStatus::K32GetModuleFileNameExW;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetShellWindow, GetWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -834,31 +836,55 @@ pub(crate) fn should_skip_window_by_class(class_name: &str) -> bool {
     SKIP_CLASSES.contains(&class_name)
 }
 
+/// Get the full executable path for a process by PID (e.g., `D:\Games\Hades\Hades.exe`).
+///
+/// Uses `QueryFullProcessImageNameW` with `PROCESS_QUERY_LIMITED_INFORMATION` so it works
+/// across 32/64-bit processes and protected/elevated games, falling back to
+/// `K32GetModuleFileNameExW` if needed.
+pub fn get_process_executable_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut cap: usize = 1024;
+        let path = loop {
+            let mut buffer: Vec<u16> = vec![0; cap];
+            let mut size = buffer.len() as u32;
+            match QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            ) {
+                Ok(()) if size > 0 => {
+                    break Some(String::from_utf16_lossy(&buffer[..size as usize]));
+                }
+                Err(err) if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && cap < 32_768 => {
+                    cap *= 2;
+                    continue;
+                }
+                _ => {
+                    let mut fallback: Vec<u16> = vec![0; 1024];
+                    let len = K32GetModuleFileNameExW(Some(handle), None, &mut fallback);
+                    if len > 0 && (len as usize) < fallback.len() {
+                        break Some(String::from_utf16_lossy(&fallback[..len as usize]));
+                    }
+                    break None;
+                }
+            }
+        };
+        let _ = CloseHandle(handle);
+        path
+    }
+}
+
 /// Get the executable name for a process by PID.
 ///
 /// Returns just the filename (e.g., "notepad.exe"), not the full path.
 /// Returns None if the process cannot be accessed or doesn't exist.
 pub fn get_process_executable(pid: u32) -> Option<String> {
-    unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) => h,
-            Err(_) => return None,
-        };
-
-        // Extended-length buffer for long paths.
-        let mut buffer: Vec<u16> = vec![0; 1024];
-        let len = K32GetModuleFileNameExW(Some(handle), None, &mut buffer);
-
-        let _ = CloseHandle(handle);
-
-        if len == 0 || len as usize >= buffer.len() {
-            // len == 0: call failed; len >= buffer size: path was truncated
-            return None;
-        }
-
-        let path = String::from_utf16_lossy(&buffer[..len as usize]);
-        path.rsplit('\\').next().map(|s| s.to_string())
-    }
+    get_process_executable_path(pid).and_then(|path| path.rsplit('\\').next().map(str::to_string))
 }
 
 pub struct TopLevelWindowIdCollection {

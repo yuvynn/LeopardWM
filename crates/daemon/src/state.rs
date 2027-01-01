@@ -907,6 +907,8 @@ pub(crate) struct AppState {
     #[cfg(test)]
     pub(crate) injected_enumerated_windows: Option<Vec<leopardwm_platform_win32::WindowInfo>>,
     #[cfg(test)]
+    pub(crate) injected_process_paths: Option<HashMap<u32, String>>,
+    #[cfg(test)]
     pub(crate) injected_native_restore_error: Option<String>,
     #[cfg(test)]
     pub(crate) injected_native_uncloak_count: AtomicUsize,
@@ -1414,6 +1416,8 @@ impl AppState {
             injected_off_current_desktop_hwnds: HashSet::new(),
             #[cfg(test)]
             injected_enumerated_windows: None,
+            #[cfg(test)]
+            injected_process_paths: None,
             #[cfg(test)]
             injected_native_restore_error: None,
             #[cfg(test)]

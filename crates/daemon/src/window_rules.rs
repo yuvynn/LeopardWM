@@ -7,7 +7,8 @@ use leopardwm_ipc::log_text;
 #[cfg(not(test))]
 use leopardwm_platform_win32::enumerate_windows;
 use leopardwm_platform_win32::{
-    find_monitor_for_rect, get_process_executable, scale_px, MonitorId, WindowInfo,
+    find_monitor_for_rect, get_process_executable, get_process_executable_path, scale_px,
+    MonitorId, WindowInfo,
 };
 use tracing::{debug, info, warn};
 
@@ -343,6 +344,18 @@ impl AppState {
                 )
             });
 
+            let folder_fullscreen = self.should_open_fullscreen_from_folder(win_info.process_id);
+            let native_app_fullscreen = folder_fullscreen
+                .then(|| {
+                    crate::event_handler::detect_application_fullscreen(
+                        self.monitors.values(),
+                        Some(win_info.rect),
+                        None,
+                        false,
+                    )
+                })
+                .flatten();
+
             let target_idx = self.active_workspace_idx(monitor_id);
             let _ = self.ensure_workspace_exists(monitor_id, target_idx);
             if let Some(workspace) = self
@@ -375,17 +388,25 @@ impl AppState {
 
                         match workspace.add_floating(win_info.hwnd, rule_rect) {
                             Ok(()) => {
+                                if folder_fullscreen {
+                                    if let Some(app_fs) = native_app_fullscreen {
+                                        self.application_fullscreen.insert(win_info.hwnd, app_fs);
+                                    } else {
+                                        workspace.toggle_fullscreen_window(win_info.hwnd);
+                                    }
+                                }
                                 self.window_managed_at
                                     .insert(win_info.hwnd, std::time::Instant::now());
                                 self.record_managed_lifetime(win_info.hwnd, None);
                                 self.record_managed_window_identity(&win_info);
                                 info!(
-                                    "Added floating window: {} ({}) to monitor {} - {}x{}",
+                                    "Added floating window: {} ({}) to monitor {} - {}x{}{}",
                                     log_text::title(&win_info.title),
                                     log_text::name(&win_info.class_name),
                                     monitor_id,
                                     rule_rect.width,
-                                    rule_rect.height
+                                    rule_rect.height,
+                                    if folder_fullscreen { " [fullscreen folder]" } else { "" }
                                 );
                                 added += 1;
                             }
@@ -397,18 +418,26 @@ impl AppState {
                     config::WindowAction::Tile => {
                         match workspace.insert_window(win_info.hwnd, None) {
                             Ok(()) => {
+                                if folder_fullscreen {
+                                    if let Some(app_fs) = native_app_fullscreen {
+                                        self.application_fullscreen.insert(win_info.hwnd, app_fs);
+                                    } else {
+                                        workspace.toggle_fullscreen_window(win_info.hwnd);
+                                    }
+                                }
                                 self.window_managed_at
                                     .insert(win_info.hwnd, std::time::Instant::now());
                                 self.record_managed_lifetime(win_info.hwnd, None);
                                 self.record_managed_window_identity(&win_info);
                                 self.disable_snap_for_window(win_info.hwnd);
                                 info!(
-                                    "Added tiled window: {} ({}) to monitor {} - {}x{}",
+                                    "Added tiled window: {} ({}) to monitor {} - {}x{}{}",
                                     log_text::title(&win_info.title),
                                     log_text::name(&win_info.class_name),
                                     monitor_id,
                                     win_info.rect.width,
-                                    win_info.rect.height
+                                    win_info.rect.height,
+                                    if folder_fullscreen { " [fullscreen folder]" } else { "" }
                                 );
                                 added += 1;
                             }
@@ -487,6 +516,29 @@ impl AppState {
         }
         #[cfg(not(test))]
         Ok(enumerate_windows()?)
+    }
+
+    /// Resolve the full executable path for a process ID (with test hook override).
+    pub(crate) fn executable_path_for_admission(&self, pid: u32) -> Option<String> {
+        #[cfg(test)]
+        if let Some(paths) = &self.injected_process_paths {
+            return paths.get(&pid).cloned();
+        }
+        get_process_executable_path(pid)
+    }
+
+    /// Returns `true` if `pid`'s executable resides inside any configured
+    /// `behavior.fullscreen_folders`. Short-circuits with zero Win32 overhead
+    /// when no folders are configured.
+    pub(crate) fn should_open_fullscreen_from_folder(&self, pid: u32) -> bool {
+        if self.config.behavior.fullscreen_folders.is_empty() {
+            return false;
+        }
+        self.executable_path_for_admission(pid)
+            .as_deref()
+            .is_some_and(|path| {
+                config::path_matches_any_folder(path, &self.config.behavior.fullscreen_folders)
+            })
     }
 
     /// Match once at admission and remember size-ignored windows for size/title retries.
