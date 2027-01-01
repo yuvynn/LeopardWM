@@ -459,7 +459,11 @@ impl AppState {
         if self.reduce_motion {
             return 0;
         }
-        u32::try_from(self.config.animation.overview_duration_ms).unwrap_or(0)
+        let duration = self
+            .config
+            .animation
+            .scaled_duration_ms(self.config.animation.overview_duration_ms);
+        u32::try_from(duration).unwrap_or(0)
     }
 
     // Include scrolled-out columns and packed floats in one uniform transform.

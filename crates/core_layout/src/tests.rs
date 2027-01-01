@@ -9152,4 +9152,188 @@ mod tests {
         // Window 99 from the 5th row was merged into the 4th row (index 3).
         assert_eq!(ws.rows()[MAX_ROWS - 1].columns()[0].windows(), &[99]);
     }
+
+    #[test]
+    fn test_niri_spring_regimes_and_settling() {
+        // Critically damped (Niri default): monotonic 0 -> 1, no overshoot.
+        let critical = SpringParams::new(1.0, 800.0, 0.0001);
+        let dur_crit = critical.unit_settling_duration_ms(MAX_SPRING_DURATION_MS);
+        assert!((200..=700).contains(&dur_crit), "dur_crit={dur_crit}");
+        let mut prev = 0.0;
+        for step in 1..=40 {
+            let t = (dur_crit as f64 / 1000.0) * (step as f64 / 40.0);
+            let p = critical.unit_progress(t);
+            assert!(p >= prev - 1e-9, "critically damped must be monotonic");
+            assert!(p <= 1.0 + 1e-6, "critically damped must not overshoot");
+            prev = p;
+        }
+        assert!((prev - 1.0).abs() < 0.001);
+
+        // Underdamped (Niri bouncy): briefly overshoots > 1.0 then settles near 1.0.
+        let bouncy = SpringParams::new(0.75, 800.0, 0.0001);
+        let dur_bouncy = bouncy.unit_settling_duration_ms(MAX_SPRING_DURATION_MS);
+        let mut max_p = 0.0_f64;
+        for ms in (8..=dur_bouncy).step_by(8) {
+            max_p = max_p.max(bouncy.unit_progress(ms as f64 / 1000.0));
+        }
+        assert!(
+            max_p > 1.01,
+            "underdamped spring should overshoot slightly, max_p={max_p}"
+        );
+        let end_p = bouncy.unit_progress(dur_bouncy as f64 / 1000.0);
+        assert!((end_p - 1.0).abs() < 0.002, "end_p={end_p}");
+
+        // Overdamped: slower monotonic rise than critically damped.
+        let heavy = SpringParams::new(1.5, 800.0, 0.0001);
+        assert!(heavy.unit_progress(0.08) < critical.unit_progress(0.08));
+        assert!(heavy.unit_settling_duration_ms(MAX_SPRING_DURATION_MS) > dur_crit);
+    }
+
+    #[test]
+    fn test_scroll_animation_with_spring_velocity_and_slowdown() {
+        let spring = SpringParams::new(1.0, 800.0, 0.0001);
+        let normal = ScrollAnimation::with_spring(0.0, 600.0, 200, Easing::Spring, 0.0, spring, 1.0);
+        let slow = ScrollAnimation::with_spring(0.0, 600.0, 200, Easing::Spring, 0.0, spring, 2.0);
+        assert!(slow.duration_ms > normal.duration_ms);
+
+        // Zero duration always snaps immediately even for spring easing.
+        let instant = ScrollAnimation::with_spring(0.0, 600.0, 0, Easing::Spring, 0.0, spring, 1.0);
+        assert!(instant.is_complete());
+        assert_eq!(instant.current_offset(), 600.0);
+
+        // Mid-flight retarget carries velocity smoothly without backward jump.
+        let mut anim = normal;
+        anim.tick(48);
+        let pos = anim.current_offset();
+        let vel = anim.current_velocity_per_sec();
+        assert!(vel > 0.0);
+        let mut retarget = ScrollAnimation::with_spring(pos, 1200.0, 200, Easing::Spring, vel, spring, 1.0);
+        retarget.tick(16);
+        assert!(retarget.current_offset() > pos);
+        assert!(retarget.current_offset() <= 1200.0 + 1e-6);
+    }
+
+    #[test]
+    fn test_scroll_by_animated_accumulates_smoothly_and_respects_reduce_motion() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_scroll_animation(200, Easing::Spring);
+        ws.set_spring_params(SpringParams::default(), 1.0);
+        ws.insert_window(1, Some(800)).unwrap();
+        ws.insert_window(2, Some(800)).unwrap();
+        ws.insert_window(3, Some(800)).unwrap();
+
+        ws.scroll_by_animated(100.0, 1000);
+        assert!(ws.is_animating());
+        ws.tick_animation(16);
+        // Second scroll tick accumulates onto the active target (100 + 100 = 200).
+        ws.scroll_by_animated(100.0, 1000);
+        assert!(ws.is_animating());
+        ws.stop_animation();
+        assert_eq!(ws.scroll_offset(), 200.0);
+
+        // reduce_motion falls back to immediate scroll without animating.
+        ws.set_reduce_motion(true);
+        ws.scroll_by_animated(150.0, 1000);
+        assert!(!ws.is_animating());
+        assert_eq!(ws.scroll_offset(), 350.0);
+    }
+
+    #[test]
+    fn test_consume_or_expel_left_and_right() {
+        let mut ws = Workspace::with_gaps(10, 10);
+        ws.insert_window(1, Some(500)).unwrap();
+        ws.insert_window(2, Some(500)).unwrap();
+        ws.insert_window(3, Some(500)).unwrap();
+        ws.set_focus(1, 0).unwrap();
+
+        // Alone window 2 consumes into left column [1, 2].
+        assert!(ws.consume_or_expel_left());
+        assert_eq!(ws.column_count(), 2);
+        assert_eq!(ws.columns()[0].windows(), &[1, 2]);
+        assert_eq!(ws.focused_window(), Some(2));
+
+        // Now stacked window 2 expels out to a new column on the right -> [1], [2], [3].
+        assert!(ws.consume_or_expel_right());
+        assert_eq!(ws.column_count(), 3);
+        assert_eq!(ws.columns()[0].windows(), &[1]);
+        assert_eq!(ws.columns()[1].windows(), &[2]);
+        assert_eq!(ws.columns()[2].windows(), &[3]);
+        assert_eq!(ws.focused_window(), Some(2));
+
+        // Alone window 2 consumes into right column [3, 2], then expels left back out.
+        assert!(ws.consume_or_expel_right());
+        assert_eq!(ws.column_count(), 2);
+        assert_eq!(ws.columns()[1].windows(), &[3, 2]);
+        assert!(ws.consume_or_expel_left());
+        assert_eq!(ws.column_count(), 3);
+        assert_eq!(ws.columns()[1].windows(), &[2]);
+        assert_eq!(ws.columns()[2].windows(), &[3]);
+    }
+
+    #[test]
+    fn test_expand_column_to_available_width() {
+        let mut ws = Workspace::with_gaps(10, 10);
+        // Viewport = 1020 => visible_width = 1000.
+        // Columns: [300, 300] with 10px gap => 610 used, 390 unused!
+        ws.insert_window(1, Some(300)).unwrap();
+        ws.insert_window(2, Some(300)).unwrap();
+        ws.set_focus(1, 0).unwrap();
+
+        assert!(ws.expand_column_to_available_width(1020));
+        // Focused column expands to 1000 - 300 - 10 = 690, leaving col 0 visible!
+        assert_eq!(ws.columns()[0].width(), 300);
+        assert_eq!(ws.columns()[1].width(), 690);
+
+        // Calling again when already filling available width is a no-op.
+        assert!(!ws.expand_column_to_available_width(1020));
+    }
+
+    #[test]
+    fn test_center_visible_columns_animated() {
+        let mut ws = Workspace::with_gaps(10, 0);
+        ws.set_reduce_motion(true);
+        ws.set_center_past_edges(true);
+        // Three columns: 0:[0..400], 1:[410..810], 2:[820..1220] in 1000px viewport.
+        // At scroll=0, cols 0 and 1 are fully visible spanning [0..810] (width 810).
+        // Centering [0..810] in 1000px viewport sets scroll = 405 - 500 = -95.
+        ws.insert_window(1, Some(400)).unwrap();
+        ws.insert_window(2, Some(400)).unwrap();
+        ws.insert_window(3, Some(400)).unwrap();
+        ws.set_scroll_offset(0.0);
+
+        ws.center_visible_columns_animated(1000);
+        assert!((ws.scroll_offset() - (-95.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_reset_focused_window_height_preserves_sibling_ratios() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.insert_window(1, Some(600)).unwrap();
+        ws.insert_window_in_column(2, 0).unwrap();
+        ws.insert_window_in_column(3, 0).unwrap();
+        // Customize heights: focus window 0 and set height weight to 0.6.
+        ws.set_focus(0, 0).unwrap();
+        assert!(ws.cycle_height(&[0.6]));
+        assert!((ws.columns()[0].height_weights[0] - 0.6).abs() < 0.01);
+
+        // Reset focused window height back to 1/3.
+        assert!(ws.reset_focused_window_height());
+        assert!((ws.columns()[0].height_weights[0] - (1.0 / 3.0)).abs() < 1e-6);
+        // Calling again when already equal is a no-op.
+        assert!(!ws.reset_focused_window_height());
+    }
+
+    #[test]
+    fn test_scroll_delta_to_reveal_window() {
+        let mut ws = Workspace::with_gaps(0, 0);
+        ws.set_centering_mode(CenteringMode::JustInView);
+        ws.insert_window(1, Some(600)).unwrap();
+        ws.insert_window(2, Some(600)).unwrap();
+        ws.set_scroll_offset(0.0);
+
+        // Viewport 1000: window 1 [0..600] is fully visible -> delta 0.
+        assert_eq!(ws.scroll_delta_to_reveal_window(1, 1000), Some(0.0));
+        // Window 2 [600..1200] extends 200px past right edge -> delta 200.
+        assert_eq!(ws.scroll_delta_to_reveal_window(2, 1000), Some(200.0));
+    }
 }

@@ -214,7 +214,7 @@ impl AppState {
             if self.reduce_motion {
                 0
             } else {
-                u32::try_from(duration).unwrap_or(0)
+                u32::try_from(animation.scaled_duration_ms(duration)).unwrap_or(0)
             }
         };
         let model = StripModel {

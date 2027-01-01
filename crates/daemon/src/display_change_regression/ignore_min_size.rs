@@ -388,6 +388,8 @@ fn membership_is_tiled_windows_matched_by_any_flagged_rule() {
                 elapsed_ms: 0,
                 duration_ms: 150,
                 easing: Default::default(),
+                spring_params: None,
+                slowdown: 1.0,
                 ghosted_wids: Default::default(),
                 suppress_landing_focus_resync: false,
                 defer_focus_border: false,

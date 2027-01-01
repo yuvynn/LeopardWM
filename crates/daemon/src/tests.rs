@@ -3218,6 +3218,8 @@ fn test_current_maximize_hold_cleans_only_target_ghost_state() {
         elapsed_ms: 16,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids: HashSet::from([100, 200]),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -3287,6 +3289,8 @@ fn test_application_fullscreen_entry_removes_only_its_ghost_transition_state() {
         elapsed_ms: 16,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids,
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -3588,6 +3592,8 @@ fn test_partition_for_animation_routes_ghosted_wids_to_ghost_stream() {
         elapsed_ms: 0,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids,
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -4476,6 +4482,8 @@ fn test_partition_for_animation_missing_handle_drops_placement() {
         elapsed_ms: 0,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids,
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -4760,6 +4768,8 @@ fn departing_ghost_fixture() -> AppState {
         elapsed_ms: 16,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids: HashSet::from([100, 200]),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -23323,6 +23333,8 @@ fn test_protected_only_animation_frame_dispatches_and_settles_transition() {
         elapsed_ms: 16,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids: HashSet::new(),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -24060,6 +24072,8 @@ async fn test_animation_frame_handler_updates_border_once() {
         elapsed_ms: 0,
         duration_ms: 10_000,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids: HashSet::new(),
         suppress_landing_focus_resync: false,
         defer_focus_border: false,
@@ -40361,4 +40375,137 @@ fn auto_width_drag_detach_manual_column_preserves_peers_until_drop() {
         .unwrap()
         .is_floating(dragged.window_id));
     assert_eq!(row0_widths(&state), vec![600, 600]);
+}
+
+#[test]
+fn test_workspace_auto_back_and_forth() {
+    let mut cfg = test_config();
+    cfg.behavior.workspace_auto_back_and_forth = true;
+    let mut state = AppState::new_with_config(cfg, test_monitors());
+    state.paused = true;
+
+    assert_eq!(state.active_workspace_idx(1), 0);
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(1), 1);
+
+    // Switching to already-active workspace 2 returns to workspace 1.
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 2 }),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(1), 0);
+
+    // Switching to already-active workspace 1 returns back to workspace 2.
+    assert_eq!(
+        state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.active_workspace_idx(1), 1);
+}
+
+#[test]
+fn test_focus_follows_mouse_max_scroll_amount_blocks_large_edge_jump() {
+    let mut cfg = test_config();
+    cfg.layout.gap = 0;
+    cfg.layout.outer_gap_left = 0;
+    cfg.layout.outer_gap_right = 0;
+    cfg.layout.centering_mode = config::CenteringModeConfig::JustInView;
+    cfg.behavior.focus_follows_mouse = true;
+    cfg.behavior.focus_follows_mouse_max_scroll_amount = Some(0.05); // 5% of 1920 = 96px
+    let mut state = AppState::new_with_config(cfg, test_monitors());
+    state.paused = true;
+
+    let ws = state.focused_workspace_mut().unwrap();
+    ws.insert_window(100, Some(1200)).unwrap();
+    ws.insert_window(200, Some(1200)).unwrap();
+    ws.set_focus(0, 0).unwrap();
+    ws.set_scroll_offset(0.0);
+
+    // Window 200 sits at [1200..2400], requiring a 480px scroll (> 96px) -> skipped!
+    assert!(!state.apply_focus_follows_mouse(200));
+    assert_eq!(state.focused_workspace().unwrap().focused_window(), Some(100));
+
+    // Window 100 requires 0px scroll -> allowed!
+    assert!(state.apply_focus_follows_mouse(100));
+    assert_eq!(state.focused_workspace().unwrap().focused_window(), Some(100));
+}
+
+#[test]
+fn test_niri_commands_and_spring_config_validation() {
+    let mut cfg = test_config();
+    cfg.animation.easing = leopardwm_core_layout::Easing::Spring;
+    cfg.animation.spring_damping_ratio = 0.8;
+    cfg.animation.spring_stiffness = 800.0;
+    cfg.animation.spring_epsilon = 0.0001;
+    cfg.animation.slowdown = 1.0;
+    let warnings = cfg.validate();
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    // Out-of-range spring & hover-scroll values clamp cleanly with warnings.
+    let mut bad = test_config();
+    bad.animation.spring_damping_ratio = -5.0;
+    bad.animation.spring_stiffness = 999_999.0;
+    bad.animation.spring_epsilon = 0.0;
+    bad.animation.slowdown = 0.01;
+    bad.behavior.focus_follows_mouse_max_scroll_amount = Some(2.5);
+    let bad_warnings = bad.validate();
+    assert!(bad_warnings.len() >= 5);
+    assert_eq!(
+        bad.animation.spring_damping_ratio,
+        leopardwm_core_layout::MIN_SPRING_DAMPING_RATIO
+    );
+    assert_eq!(
+        bad.animation.spring_stiffness,
+        leopardwm_core_layout::MAX_SPRING_STIFFNESS
+    );
+    assert_eq!(
+        bad.animation.spring_epsilon,
+        leopardwm_core_layout::MIN_SPRING_EPSILON
+    );
+    assert_eq!(
+        bad.animation.slowdown,
+        leopardwm_core_layout::MIN_ANIMATION_SLOWDOWN
+    );
+    assert_eq!(bad.behavior.focus_follows_mouse_max_scroll_amount, Some(1.0));
+
+    // End-to-end IPC dispatch for new Niri commands.
+    let mut state = AppState::new_with_config(cfg, test_monitors());
+    state.paused = true;
+    {
+        let ws = state.focused_workspace_mut().unwrap();
+        ws.insert_window(10, Some(400)).unwrap();
+        ws.insert_window(20, Some(400)).unwrap();
+        ws.set_focus(1, 0).unwrap();
+    }
+    assert_eq!(
+        state.handle_command(IpcCommand::ExpandColumnToAvailableWidth),
+        IpcResponse::Ok
+    );
+    assert!(state.focused_workspace().unwrap().columns()[1].width() > 400);
+
+    assert_eq!(
+        state.handle_command(IpcCommand::ConsumeOrExpelLeft),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_workspace().unwrap().column_count(), 1);
+    assert_eq!(
+        state.focused_workspace().unwrap().columns()[0].windows(),
+        &[10, 20]
+    );
+    assert_eq!(
+        state.handle_command(IpcCommand::ResetWindowHeight),
+        IpcResponse::Ok
+    );
+    assert_eq!(
+        state.handle_command(IpcCommand::ConsumeOrExpelRight),
+        IpcResponse::Ok
+    );
+    assert_eq!(state.focused_workspace().unwrap().column_count(), 2);
+    assert_eq!(
+        state.handle_command(IpcCommand::CenterVisibleColumns),
+        IpcResponse::Ok
+    );
 }

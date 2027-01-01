@@ -261,6 +261,8 @@ fn release_aborts_transitions_but_preserves_crossfade_acknowledgement_ownership(
         elapsed_ms: 16,
         duration_ms: 150,
         easing: leopardwm_core_layout::Easing::default(),
+        spring_params: None,
+        slowdown: 1.0,
         ghosted_wids: HashSet::new(),
         suppress_landing_focus_resync: true,
         defer_focus_border: false,

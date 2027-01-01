@@ -651,6 +651,10 @@ impl AppState {
                     self.config.animation.scroll_duration_ms,
                     self.config.animation.easing,
                 );
+                workspace.set_spring_params(
+                    self.config.animation.spring_params(),
+                    self.config.animation.slowdown,
+                );
                 self.workspaces.insert(monitor.id, vec![workspace]);
                 self.active_workspace.insert(monitor.id, 0);
                 info!("Created workspace for new monitor {}", monitor.id);

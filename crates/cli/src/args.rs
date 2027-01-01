@@ -105,6 +105,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         direction: ConsumeDirection,
     },
+    /// Niri-style: consume alone window into neighbor column, or expel stacked window out
+    ConsumeOrExpel {
+        #[command(subcommand)]
+        direction: ExpelDirection,
+    },
     /// Resize the focused column
     Resize {
         /// Width delta in pixels (positive to grow, negative to shrink)
@@ -206,12 +211,16 @@ pub(crate) enum Commands {
     },
     /// Center the focused column in the viewport
     CenterColumn,
+    /// Center all currently visible columns as a group in the viewport
+    CenterVisibleColumns,
     /// Align the focused column with the left edge
     AlignColumnLeft,
     /// Align the focused column with the right edge
     AlignColumnRight,
     /// Maximize the focused column to fill the viewport width
     MaximizeColumn,
+    /// Expand the focused column to fill remaining available viewport width
+    ExpandColumn,
     /// Equalize all column widths
     EqualizeWidths,
     /// Cycle focused column width through presets, wrapping at the end.
@@ -226,6 +235,8 @@ pub(crate) enum Commands {
     CycleHeightUp,
     /// Cycle focused window height down through presets
     CycleHeightDown,
+    /// Reset the focused window's height weight back to equal default share
+    ResetHeight,
     /// Equalize window heights in the focused column
     EqualizeHeights,
     /// Switch to workspace N (1-9)

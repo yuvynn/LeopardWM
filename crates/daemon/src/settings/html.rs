@@ -1210,6 +1210,10 @@ input[type="range"]::-webkit-slider-thumb {
             <input type="number" id="behavior-focus_follows_mouse_delay_ms" min="50" max="2000">
           </div>
           <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.behavior.focus_follows_mouse_max_scroll_amount.label"></div><div class="field-desc" data-i18n="settings.behavior.focus_follows_mouse_max_scroll_amount.description"></div></div>
+            <input type="number" id="behavior-focus_follows_mouse_max_scroll_amount" min="0" max="1" step="0.05" data-i18n-placeholder="settings.behavior.focus_follows_mouse_max_scroll_amount.placeholder">
+          </div>
+          <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.behavior.focus_lock_modifier.label"></div><div class="field-desc" data-i18n="settings.behavior.focus_lock_modifier.description"></div></div>
             <div class="combobox" id="cb-behavior-focus_lock_modifier">
               <button class="combobox-trigger" type="button"><span class="combobox-text" data-i18n="settings.text.focus_lock_none"></span><svg class="combobox-chevron" viewBox="0 0 12 12"><path d="M2.15 4.65a.5.5 0 01.7 0L6 7.79l3.15-3.14a.5.5 0 11.7.7l-3.5 3.5a.5.5 0 01-.7 0l-3.5-3.5a.5.5 0 010-.7z"/></svg></button>
@@ -1256,6 +1260,10 @@ input[type="range"]::-webkit-slider-thumb {
           <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.behavior.skip_empty_workspaces.label"></div><div class="field-desc" data-i18n="settings.behavior.skip_empty_workspaces.description"></div></div>
             <label class="toggle"><input type="checkbox" id="behavior-skip_empty_workspaces"><span class="track"></span><span class="thumb"></span></label>
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.behavior.workspace_auto_back_and_forth.label"></div><div class="field-desc" data-i18n="settings.behavior.workspace_auto_back_and_forth.description"></div></div>
+            <label class="toggle"><input type="checkbox" id="behavior-workspace_auto_back_and_forth"><span class="track"></span><span class="thumb"></span></label>
           </div>
           <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.behavior.follow_window_to_workspace.label"></div><div class="field-desc" data-i18n="settings.behavior.follow_window_to_workspace.description"></div></div>
@@ -1403,6 +1411,8 @@ input[type="range"]::-webkit-slider-thumb {
               <button class="combobox-trigger" type="button"><span class="combobox-text" data-i18n="settings.text.preset_default"></span><svg class="combobox-chevron" viewBox="0 0 12 12"><path d="M2.15 4.65a.5.5 0 01.7 0L6 7.79l3.15-3.14a.5.5 0 11.7.7l-3.5 3.5a.5.5 0 01-.7 0l-3.5-3.5a.5.5 0 010-.7z"/></svg></button>
               <div class="combobox-popup">
                 <div class="combobox-option selected" data-value="default" data-i18n="settings.text.preset_default"></div>
+                <div class="combobox-option" data-value="niri" data-i18n="settings.text.preset_niri"></div>
+                <div class="combobox-option" data-value="niri_bouncy" data-i18n="settings.text.preset_niri_bouncy"></div>
                 <div class="combobox-option" data-value="pond" data-i18n="settings.text.preset_pond"></div>
                 <div class="combobox-option" data-value="custom" data-i18n="settings.text.preset_custom"></div>
               </div>
@@ -1436,6 +1446,22 @@ input[type="range"]::-webkit-slider-thumb {
                 <div class="combobox-option" data-value="spring" data-i18n="settings.text.spring"></div>
               </div>
             </div>
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.animation.spring_damping_ratio.label"></div><div class="field-desc" data-i18n="settings.animation.spring_damping_ratio.description"></div></div>
+            <input type="number" id="animation-spring_damping_ratio" min="0.1" max="10" step="0.05">
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.animation.spring_stiffness.label"></div><div class="field-desc" data-i18n="settings.animation.spring_stiffness.description"></div></div>
+            <input type="number" id="animation-spring_stiffness" min="1" max="10000" step="50">
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.animation.spring_epsilon.label"></div><div class="field-desc" data-i18n="settings.animation.spring_epsilon.description"></div></div>
+            <input type="number" id="animation-spring_epsilon" min="0.00001" max="0.1" step="0.0001">
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.animation.slowdown.label"></div><div class="field-desc" data-i18n="settings.animation.slowdown.description"></div></div>
+            <input type="number" id="animation-slowdown" min="0.1" max="10" step="0.1">
           </div>
           <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.animation.reduce_motion_on_battery.label"></div><div class="field-desc" data-i18n="settings.animation.reduce_motion_on_battery.description"></div></div>
@@ -1885,6 +1911,20 @@ if (window.matchMedia) {
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 function val(id) { return document.getElementById(id).value; }
 function num(id) { return parseInt(document.getElementById(id).value, 10) || 0; }
+function flt(id, fallback) {
+  var el = document.getElementById(id);
+  if (!el) return fallback;
+  var v = parseFloat(el.value);
+  return Number.isFinite(v) ? v : fallback;
+}
+function optFlt(id) {
+  var el = document.getElementById(id);
+  if (!el) return null;
+  var raw = String(el.value == null ? '' : el.value).trim();
+  if (!raw) return null;
+  var v = parseFloat(raw);
+  return Number.isFinite(v) ? v : null;
+}
 var selectedWidthPresetRow = null;
 var selectedSecondaryWidthPresetRow = null;
 var lastValidWidthPresets = [0.333, 0.5, 0.667];
@@ -2092,10 +2132,12 @@ function init(cfg) {
   setChecked('behavior-keep_awake', cfg.behavior.keep_awake);
   setCb('cb-behavior-focus_lock_modifier', cfg.behavior.focus_lock_modifier || 'none');
   setVal('behavior-focus_follows_mouse_delay_ms', cfg.behavior.focus_follows_mouse_delay_ms);
+  setVal('behavior-focus_follows_mouse_max_scroll_amount', cfg.behavior.focus_follows_mouse_max_scroll_amount != null ? cfg.behavior.focus_follows_mouse_max_scroll_amount : '');
   setVal('behavior-move_step', cfg.behavior.move_step);
   setChecked('behavior-mouse_follows_focus', cfg.behavior.mouse_follows_focus === true);
   setCb('cb-behavior-workspace_edge_wrap', cfg.behavior.workspace_edge_wrap || 'off');
   setChecked('behavior-skip_empty_workspaces', cfg.behavior.skip_empty_workspaces === true);
+  setChecked('behavior-workspace_auto_back_and_forth', cfg.behavior.workspace_auto_back_and_forth === true);
   setChecked('behavior-follow_window_to_workspace', cfg.behavior.follow_window_to_workspace === true);
   setChecked('behavior-focus_crosses_monitors', cfg.behavior.focus_crosses_monitors === true);
   setChecked('behavior-focus_wrap', cfg.behavior.focus_wrap === true);
@@ -2163,6 +2205,10 @@ function init(cfg) {
   setVal('animation-scroll_duration_ms', anim.scroll_duration_ms != null ? anim.scroll_duration_ms : 200);
   setVal('animation-overview_duration_ms', anim.overview_duration_ms != null ? anim.overview_duration_ms : 150);
   setCb('cb-animation-easing', anim.easing || 'ease_out');
+  setVal('animation-spring_damping_ratio', anim.spring_damping_ratio != null ? anim.spring_damping_ratio : 1.0);
+  setVal('animation-spring_stiffness', anim.spring_stiffness != null ? anim.spring_stiffness : 800);
+  setVal('animation-spring_epsilon', anim.spring_epsilon != null ? anim.spring_epsilon : 0.0001);
+  setVal('animation-slowdown', anim.slowdown != null ? anim.slowdown : 1.0);
   syncAnimationPreset();
   setChecked('animation-reduce_motion_on_battery', anim.reduce_motion_on_battery !== false);
 
@@ -2244,8 +2290,10 @@ function refreshCommandLabels() {
 }
 
 var ANIMATION_PRESETS = {
-  default: { layout_duration_ms: 150, workspace_switch_duration_ms: 200, scroll_duration_ms: 200, overview_duration_ms: 150, easing: 'ease_out' },
-  pond: { layout_duration_ms: 320, workspace_switch_duration_ms: 300, scroll_duration_ms: 280, overview_duration_ms: 280, easing: 'spring' }
+  default: { layout_duration_ms: 150, workspace_switch_duration_ms: 200, scroll_duration_ms: 200, overview_duration_ms: 150, easing: 'ease_out', spring_damping_ratio: 1.0, spring_stiffness: 800, spring_epsilon: 0.0001, slowdown: 1.0 },
+  niri: { layout_duration_ms: 200, workspace_switch_duration_ms: 200, scroll_duration_ms: 200, overview_duration_ms: 200, easing: 'spring', spring_damping_ratio: 1.0, spring_stiffness: 800, spring_epsilon: 0.0001, slowdown: 1.0 },
+  niri_bouncy: { layout_duration_ms: 200, workspace_switch_duration_ms: 200, scroll_duration_ms: 200, overview_duration_ms: 200, easing: 'spring', spring_damping_ratio: 0.8, spring_stiffness: 800, spring_epsilon: 0.0001, slowdown: 1.0 },
+  pond: { layout_duration_ms: 320, workspace_switch_duration_ms: 300, scroll_duration_ms: 280, overview_duration_ms: 280, easing: 'spring', spring_damping_ratio: 1.0, spring_stiffness: 800, spring_epsilon: 0.0001, slowdown: 1.0 }
 };
 function syncAnimationPreset() {
   var cb = document.getElementById('cb-animation-preset');
@@ -2255,7 +2303,11 @@ function syncAnimationPreset() {
     workspace_switch_duration_ms: num('animation-workspace_switch_duration_ms'),
     scroll_duration_ms: num('animation-scroll_duration_ms'),
     overview_duration_ms: num('animation-overview_duration_ms'),
-    easing: cbVal('cb-animation-easing')
+    easing: cbVal('cb-animation-easing'),
+    spring_damping_ratio: flt('animation-spring_damping_ratio', 1.0),
+    spring_stiffness: flt('animation-spring_stiffness', 800),
+    spring_epsilon: flt('animation-spring_epsilon', 0.0001),
+    slowdown: flt('animation-slowdown', 1.0)
   };
   var matched = 'custom';
   Object.keys(ANIMATION_PRESETS).forEach(function(name) {
@@ -2264,7 +2316,11 @@ function syncAnimationPreset() {
         cur.workspace_switch_duration_ms === p.workspace_switch_duration_ms &&
         cur.scroll_duration_ms === p.scroll_duration_ms &&
         cur.overview_duration_ms === p.overview_duration_ms &&
-        cur.easing === p.easing) {
+        cur.easing === p.easing &&
+        Math.abs(cur.spring_damping_ratio - p.spring_damping_ratio) < 1e-6 &&
+        Math.abs(cur.spring_stiffness - p.spring_stiffness) < 1e-6 &&
+        Math.abs(cur.spring_epsilon - p.spring_epsilon) < 1e-7 &&
+        Math.abs(cur.slowdown - p.slowdown) < 1e-6) {
       matched = name;
     }
   });
@@ -3055,11 +3111,13 @@ function readConfig(splitReads) {
       focus_follows_mouse: checked('behavior-focus_follows_mouse'),
       keep_awake: checked('behavior-keep_awake'),
       focus_follows_mouse_delay_ms: num('behavior-focus_follows_mouse_delay_ms'),
+      focus_follows_mouse_max_scroll_amount: optFlt('behavior-focus_follows_mouse_max_scroll_amount'),
       focus_lock_modifier: cbVal('cb-behavior-focus_lock_modifier'),
       move_step: num('behavior-move_step'),
       mouse_follows_focus: checked('behavior-mouse_follows_focus'),
       workspace_edge_wrap: cbVal('cb-behavior-workspace_edge_wrap'),
       skip_empty_workspaces: checked('behavior-skip_empty_workspaces'),
+      workspace_auto_back_and_forth: checked('behavior-workspace_auto_back_and_forth'),
       follow_window_to_workspace: checked('behavior-follow_window_to_workspace'),
       focus_crosses_monitors: checked('behavior-focus_crosses_monitors'),
       focus_wrap: checked('behavior-focus_wrap'),
@@ -3104,6 +3162,10 @@ function readConfig(splitReads) {
       scroll_duration_ms: num('animation-scroll_duration_ms'),
       overview_duration_ms: num('animation-overview_duration_ms'),
       easing: cbVal('cb-animation-easing'),
+      spring_damping_ratio: flt('animation-spring_damping_ratio', 1.0),
+      spring_stiffness: flt('animation-spring_stiffness', 800),
+      spring_epsilon: flt('animation-spring_epsilon', 0.0001),
+      slowdown: flt('animation-slowdown', 1.0),
       reduce_motion_on_battery: checked('animation-reduce_motion_on_battery')
     },
     workspaces: {
@@ -3483,6 +3545,10 @@ document.querySelectorAll('input[type="text"], input[type="number"]').forEach(fu
       setVal('animation-scroll_duration_ms', p.scroll_duration_ms);
       setVal('animation-overview_duration_ms', p.overview_duration_ms);
       setCb('cb-animation-easing', p.easing);
+      setVal('animation-spring_damping_ratio', p.spring_damping_ratio);
+      setVal('animation-spring_stiffness', p.spring_stiffness);
+      setVal('animation-spring_epsilon', p.spring_epsilon);
+      setVal('animation-slowdown', p.slowdown);
       autoSave(0);
     });
   }

@@ -937,6 +937,12 @@ pub struct BehaviorConfig {
     #[serde(default = "default_false")]
     pub focus_follows_mouse_skip_shrunk: bool,
 
+    /// Niri-style `focus-follows-mouse max-scroll-amount`: maximum fraction of
+    /// viewport width (`0.0` to `1.0`) the strip may scroll when focusing a
+    /// window on hover. `0.0` never scrolls on hover; unset allows any scroll.
+    #[serde(default)]
+    pub focus_follows_mouse_max_scroll_amount: Option<f64>,
+
     #[serde(default)]
     pub keep_awake: bool,
 
@@ -1019,6 +1025,11 @@ pub struct BehaviorConfig {
 
     #[serde(default = "default_false")]
     pub skip_empty_workspaces: bool,
+
+    /// Niri-style `workspace-auto-back-and-forth`: switching to the already
+    /// active workspace automatically jumps back to the previous workspace.
+    #[serde(default = "default_false")]
+    pub workspace_auto_back_and_forth: bool,
 
     #[serde(default = "default_false")]
     pub follow_window_to_workspace: bool,
@@ -1104,6 +1115,7 @@ impl Default for BehaviorConfig {
             focus_follows_mouse: false,
             switch_to_rule_workspace: false,
             focus_follows_mouse_skip_shrunk: false,
+            focus_follows_mouse_max_scroll_amount: None,
             keep_awake: false,
             focus_follows_mouse_delay_ms: default_focus_delay(),
             focus_lock_modifier: default_focus_lock_modifier(),
@@ -1121,6 +1133,7 @@ impl Default for BehaviorConfig {
             mouse_follows_focus: false,
             fullscreen_follows_focus: true,
             skip_empty_workspaces: false,
+            workspace_auto_back_and_forth: false,
             follow_window_to_workspace: false,
             focus_crosses_monitors: false,
             focus_wrap: false,
@@ -1671,6 +1684,28 @@ pub struct AnimationConfig {
     #[cfg_attr(test, schemars(with = "config_schema::EasingSchema"))]
     pub easing: leopardwm_core_layout::Easing,
 
+    /// Niri spring damping ratio (used when `easing = "spring"`).
+    /// `1.0` = critically damped (no bounce), `< 1.0` = subtle bounce (e.g. `0.8`),
+    /// `> 1.0` = overdamped. Clamped to `[0.1, 10.0]`.
+    #[serde(default = "default_spring_damping_ratio")]
+    pub spring_damping_ratio: f64,
+
+    /// Niri spring stiffness (used when `easing = "spring"`).
+    /// Higher values feel snappier (e.g. `800`–`1000`). Clamped to `[1.0, 10000.0]`.
+    #[serde(default = "default_spring_stiffness")]
+    pub spring_stiffness: f64,
+
+    /// Niri spring convergence threshold (used when `easing = "spring"`).
+    /// Smaller values settle longer with higher precision (default `0.0001`).
+    /// Clamped to `[0.00001, 0.1]`.
+    #[serde(default = "default_spring_epsilon")]
+    pub spring_epsilon: f64,
+
+    /// Global Niri-style animation speed multiplier (`1.0` = normal, `< 1.0` = faster,
+    /// `> 1.0` = slower). Clamped to `[0.1, 10.0]`.
+    #[serde(default = "default_animation_slowdown")]
+    pub slowdown: f64,
+
     /// Reduce motion (skip animations) while on battery or in Windows power
     /// saver. On by default to save power; set `false` to keep animations
     /// running on battery. The Windows "show animations" accessibility setting
@@ -1703,6 +1738,22 @@ fn default_reduce_motion_on_battery() -> bool {
     true
 }
 
+fn default_spring_damping_ratio() -> f64 {
+    leopardwm_core_layout::DEFAULT_SPRING_DAMPING_RATIO
+}
+
+fn default_spring_stiffness() -> f64 {
+    leopardwm_core_layout::DEFAULT_SPRING_STIFFNESS
+}
+
+fn default_spring_epsilon() -> f64 {
+    leopardwm_core_layout::DEFAULT_SPRING_EPSILON
+}
+
+fn default_animation_slowdown() -> f64 {
+    leopardwm_core_layout::DEFAULT_ANIMATION_SLOWDOWN
+}
+
 impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
@@ -1711,7 +1762,44 @@ impl Default for AnimationConfig {
             scroll_duration_ms: default_scroll_duration(),
             overview_duration_ms: default_overview_duration(),
             easing: leopardwm_core_layout::Easing::default(),
+            spring_damping_ratio: default_spring_damping_ratio(),
+            spring_stiffness: default_spring_stiffness(),
+            spring_epsilon: default_spring_epsilon(),
+            slowdown: default_animation_slowdown(),
             reduce_motion_on_battery: default_reduce_motion_on_battery(),
+        }
+    }
+}
+
+impl AnimationConfig {
+    /// Physical spring parameters derived from this config.
+    pub fn spring_params(&self) -> leopardwm_core_layout::SpringParams {
+        leopardwm_core_layout::SpringParams::new(
+            self.spring_damping_ratio,
+            self.spring_stiffness,
+            self.spring_epsilon,
+        )
+        .sanitized()
+    }
+
+    /// Scale a duration by `slowdown`, keeping `0` instant and capping at `MAX_ANIMATION_DURATION_MS`.
+    pub fn scaled_duration_ms(&self, base_ms: u64) -> u64 {
+        leopardwm_core_layout::scale_duration_ms(base_ms, self.slowdown, MAX_ANIMATION_DURATION_MS)
+    }
+
+    /// Compute effective transition duration: physical spring settling time when `easing == Spring`
+    /// and `base_ms > 0`, otherwise `base_ms` scaled by `slowdown`.
+    pub fn effective_transition_duration_ms(&self, base_ms: u64) -> u64 {
+        if base_ms == 0 {
+            return 0;
+        }
+        if self.easing == leopardwm_core_layout::Easing::Spring {
+            let natural = self
+                .spring_params()
+                .unit_settling_duration_ms(MAX_ANIMATION_DURATION_MS);
+            self.scaled_duration_ms(natural)
+        } else {
+            self.scaled_duration_ms(base_ms)
         }
     }
 }
@@ -1885,6 +1973,7 @@ impl Config {
     }
 
     /// Validate configuration values, clamping out-of-range fields and returning warnings.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&mut self) -> Vec<ConfigWarning> {
         let mut warnings = Vec::new();
         if !crate::locale::is_supported(&self.appearance.language) {
@@ -1915,6 +2004,71 @@ impl Config {
                 message: "floating_above_tiled has no effect without focus tracking; enable track_focus_changes"
                     .to_string(),
             });
+        }
+
+        if let Some(ref mut max_scroll) = self.behavior.focus_follows_mouse_max_scroll_amount {
+            if !max_scroll.is_finite() || !(0.0..=1.0).contains(max_scroll) {
+                let raw = *max_scroll;
+                *max_scroll = if raw.is_finite() {
+                    raw.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                warnings.push(ConfigWarning {
+                    field: "behavior.focus_follows_mouse_max_scroll_amount".to_string(),
+                    message: format!(
+                        "focus_follows_mouse_max_scroll_amount ({}) out of range 0.0..=1.0, clamped to {}",
+                        raw, *max_scroll
+                    ),
+                });
+            }
+        }
+
+        for (field, val, min, max, fallback) in [
+            (
+                "animation.spring_damping_ratio",
+                &mut self.animation.spring_damping_ratio,
+                leopardwm_core_layout::MIN_SPRING_DAMPING_RATIO,
+                leopardwm_core_layout::MAX_SPRING_DAMPING_RATIO,
+                leopardwm_core_layout::DEFAULT_SPRING_DAMPING_RATIO,
+            ),
+            (
+                "animation.spring_stiffness",
+                &mut self.animation.spring_stiffness,
+                leopardwm_core_layout::MIN_SPRING_STIFFNESS,
+                leopardwm_core_layout::MAX_SPRING_STIFFNESS,
+                leopardwm_core_layout::DEFAULT_SPRING_STIFFNESS,
+            ),
+            (
+                "animation.spring_epsilon",
+                &mut self.animation.spring_epsilon,
+                leopardwm_core_layout::MIN_SPRING_EPSILON,
+                leopardwm_core_layout::MAX_SPRING_EPSILON,
+                leopardwm_core_layout::DEFAULT_SPRING_EPSILON,
+            ),
+            (
+                "animation.slowdown",
+                &mut self.animation.slowdown,
+                leopardwm_core_layout::MIN_ANIMATION_SLOWDOWN,
+                leopardwm_core_layout::MAX_ANIMATION_SLOWDOWN,
+                leopardwm_core_layout::DEFAULT_ANIMATION_SLOWDOWN,
+            ),
+        ] {
+            if !val.is_finite() || !(min..=max).contains(val) {
+                let raw = *val;
+                *val = if raw.is_finite() {
+                    raw.clamp(min, max)
+                } else {
+                    fallback
+                };
+                warnings.push(ConfigWarning {
+                    field: field.to_string(),
+                    message: format!(
+                        "{} ({}) out of range {}..={}, clamped to {}",
+                        field, raw, min, max, *val
+                    ),
+                });
+            }
         }
 
         // animation durations clamped to a sane ceiling so a typo can't

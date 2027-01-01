@@ -5359,6 +5359,31 @@ impl AppState {
                 return false;
             }
 
+            if let Some(max_scroll_frac) =
+                self.config.behavior.focus_follows_mouse_max_scroll_amount
+            {
+                let max_scroll_px = (layout_viewport.width.max(0) as f64)
+                    * max_scroll_frac.clamp(0.0, 1.0);
+                if !self.is_application_fullscreen(hwnd)
+                    && self
+                        .workspaces
+                        .get(&monitor_id)
+                        .and_then(|v| v.get(ws_idx))
+                        .is_some_and(|ws| {
+                            !ws.is_floating(hwnd)
+                                && ws
+                                    .scroll_delta_to_reveal_window(hwnd, layout_viewport.width)
+                                    .is_some_and(|delta| delta > max_scroll_px + 0.5)
+                        })
+                {
+                    debug!(
+                        "Focus-follows-mouse: skipped window {} exceeding max scroll amount ({:.0}px)",
+                        hwnd, max_scroll_px
+                    );
+                    return false;
+                }
+            }
+
             let monitor_changed = self.focused_monitor != monitor_id;
             let target_is_active = ws_idx == self.active_workspace_idx(monitor_id);
             self.focused_monitor = monitor_id;

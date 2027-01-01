@@ -1043,7 +1043,7 @@ struct LandingRetryState {
     pre_move_windows: HashMap<WindowId, PreMoveWindow>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn apply_placements_inner(
     placements: &[WindowPlacement],
     config: &PlatformConfig,

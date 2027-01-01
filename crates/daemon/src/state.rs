@@ -354,6 +354,10 @@ pub(crate) struct LayoutTransition {
     pub(crate) elapsed_ms: u64,
     pub(crate) duration_ms: u64,
     pub(crate) easing: leopardwm_core_layout::Easing,
+    /// Physical Niri spring parameters when `easing == Easing::Spring`.
+    pub(crate) spring_params: Option<leopardwm_core_layout::SpringParams>,
+    /// Global animation slowdown factor (`1.0` = normal speed).
+    pub(crate) slowdown: f64,
     /// Window IDs being driven via a DWM thumbnail "ghost" rather than
     /// per-frame `SetWindowPos` on the live HWND. Pure data — the owning
     /// `ThumbnailHandle`s live in `AppState.ghost_handles`, which decouples
@@ -464,6 +468,16 @@ impl LayoutTransition {
     }
 
     pub(crate) fn eased_progress(&self) -> f64 {
+        if self.is_complete() {
+            return 1.0;
+        }
+        if self.easing == leopardwm_core_layout::Easing::Spring {
+            if let Some(spring) = self.spring_params {
+                let slowdown = leopardwm_core_layout::sanitize_slowdown(self.slowdown);
+                let t_sec = (self.elapsed_ms as f64 / 1000.0) / slowdown;
+                return spring.unit_progress(t_sec);
+            }
+        }
         self.easing.apply(self.progress())
     }
 
@@ -1157,6 +1171,7 @@ impl AppState {
         workspace.set_reduce_motion(initial_reduce_motion);
         workspace
             .set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
+        workspace.set_spring_params(config.animation.spring_params(), config.animation.slowdown);
         workspace
     }
 
@@ -1846,6 +1861,7 @@ impl AppState {
             ws.set_center_columns(config.layout.center_columns.center_columns.into());
             ws.set_reduce_motion(reduce_motion);
             ws.set_scroll_animation(config.animation.scroll_duration_ms, config.animation.easing);
+            ws.set_spring_params(config.animation.spring_params(), config.animation.slowdown);
             ws_vec.push(ws);
         }
         ws_vec.get_mut(idx)

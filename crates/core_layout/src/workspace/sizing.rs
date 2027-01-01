@@ -356,6 +356,79 @@ impl Workspace {
         true
     }
 
+    /// Niri-style `expand-column-to-available-width`: expand the focused column to fill
+    /// all remaining horizontal viewport space not occupied by other fully visible columns.
+    /// Does not shrink the focused column if it is already at or above the available width.
+    pub fn expand_column_to_available_width(&mut self, viewport_width: i32) -> bool {
+        if let Some(fs_wid) = self.fullscreen_window.take() {
+            self.window_min_widths.remove(&fs_wid);
+            self.window_min_heights.remove(&fs_wid);
+        }
+        let fr = self.focused_row;
+        let vis_w = self.visible_width(viewport_width);
+        if vis_w <= 0 {
+            return false;
+        }
+        let Some(row) = self.rows.get(fr) else {
+            return false;
+        };
+        let foc = row.focused_column;
+        let Some(focused_col) = row.columns.get(foc) else {
+            return false;
+        };
+        if !self.is_column_active(focused_col) {
+            return false;
+        }
+
+        let current = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |anim| anim.target());
+        let scroll_left = current.round() as i32;
+        let scroll_right = scroll_left.saturating_add(vis_w);
+        let gap = self.gap.max(0);
+
+        let mut other_count = 0_i32;
+        let mut other_widths = 0_i32;
+        let mut cursor_x = 0_i32;
+        for (idx, column) in row.columns.iter().enumerate() {
+            if !self.is_column_active(column) {
+                continue;
+            }
+            let width = self.effective_column_width(fr, column, viewport_width);
+            let col_right = cursor_x.saturating_add(width);
+            if idx != foc
+                && cursor_x >= scroll_left.saturating_sub(1)
+                && col_right <= scroll_right.saturating_add(1)
+            {
+                other_count += 1;
+                other_widths = other_widths.saturating_add(width);
+            }
+            cursor_x = col_right.saturating_add(gap);
+        }
+
+        let used_by_others = other_widths.saturating_add(gap.saturating_mul(other_count));
+        let available = vis_w.saturating_sub(used_by_others).max(MIN_COLUMN_WIDTH);
+        let prev_width = focused_col.width();
+        let prev_effective = self.effective_column_width(fr, focused_col, viewport_width);
+        if available <= prev_effective {
+            return false;
+        }
+
+        self.mark_single_column_manual(fr, foc);
+        let column = &mut self.rows[fr].columns[foc];
+        column.maximized_restore = None;
+        column.set_width(available);
+        column.manual_width = true;
+        for wid in column.windows() {
+            self.window_min_widths.remove(wid);
+            self.window_min_heights.remove(wid);
+        }
+        let column = &self.rows[fr].columns[foc];
+        column.width() != prev_width
+            || self.effective_column_width(fr, column, viewport_width) != prev_effective
+    }
+
     /// Set the focused column's width as a fraction of usable viewport width.
     pub fn set_focused_column_width_fraction(
         &mut self,
@@ -894,6 +967,35 @@ impl Workspace {
             .iter()
             .zip(before.iter())
             .any(|(a, b)| a != b)
+    }
+
+    /// Niri-style `reset-window-height`: reset the focused window's height weight
+    /// back to its equal default share (`1 / len`), scaling sibling weights proportionally.
+    pub fn reset_focused_window_height(&mut self) -> bool {
+        let fr = self.focused_row;
+        let foc = self.rows[fr].focused_column;
+        let win_idx = self.rows[fr].focused_window_in_column;
+        let Some(col) = self.rows[fr].columns.get_mut(foc) else {
+            return false;
+        };
+        if col.len() <= 1 || col.is_tabbed() || win_idx >= col.len() {
+            return false;
+        }
+        col.ensure_height_weights();
+        let before = col.height_weights.clone();
+        let default_weight = 1.0 / col.len() as f64;
+        col.set_height_weight(win_idx, default_weight);
+        let changed = col
+            .height_weights
+            .iter()
+            .zip(before.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-6);
+        if changed {
+            for wid in col.windows() {
+                self.window_min_heights.remove(wid);
+            }
+        }
+        changed
     }
 
     pub fn equalize_focused_column_heights(&mut self) -> bool {

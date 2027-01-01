@@ -297,6 +297,10 @@ impl AppState {
                     self.config.animation.scroll_duration_ms,
                     self.config.animation.easing,
                 );
+                workspace.set_spring_params(
+                    self.config.animation.spring_params(),
+                    self.config.animation.slowdown,
+                );
                 let centered_rows = leaving_column_centering
                     .then(|| workspace.begin_leaving_column_centering(viewport_width));
                 params.apply_to(workspace, ws_idx);

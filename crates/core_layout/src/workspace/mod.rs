@@ -7,7 +7,10 @@ pub mod state;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use crate::animation::{Easing, DEFAULT_ANIMATION_DURATION_MS};
+use crate::animation::{
+    sanitize_slowdown, Easing, SpringParams, DEFAULT_ANIMATION_DURATION_MS,
+    DEFAULT_ANIMATION_SLOWDOWN,
+};
 use crate::column::Column;
 use crate::row::WorkspaceRow;
 use crate::types::*;
@@ -113,6 +116,12 @@ pub struct Workspace {
     /// Scroll easing supplied by the daemon's `[animation].easing`; defaults to cubic ease-out.
     #[serde(skip)]
     pub(crate) scroll_easing: Easing,
+    /// Physical spring parameters used when `scroll_easing == Easing::Spring`.
+    #[serde(skip)]
+    pub(crate) scroll_spring: SpringParams,
+    /// Global animation slowdown multiplier (`1.0` = normal speed).
+    #[serde(skip)]
+    pub(crate) animation_slowdown: f64,
     /// Lets centering scroll to negative offsets or past the maximum scroll.
     #[serde(skip)]
     pub(crate) center_past_edges: bool,
@@ -296,6 +305,8 @@ impl Default for Workspace {
             reduce_motion: false,
             scroll_duration_ms: DEFAULT_ANIMATION_DURATION_MS,
             scroll_easing: Easing::default(),
+            scroll_spring: SpringParams::default(),
+            animation_slowdown: DEFAULT_ANIMATION_SLOWDOWN,
             center_past_edges: false,
             center_columns: CenterColumns::Off,
             fit_unfocused: false,
@@ -930,6 +941,22 @@ impl Workspace {
     pub fn set_scroll_animation(&mut self, duration_ms: u64, easing: Easing) {
         self.scroll_duration_ms = duration_ms;
         self.scroll_easing = easing;
+    }
+
+    /// Set Niri physical spring parameters and global animation slowdown multiplier.
+    pub fn set_spring_params(&mut self, spring: SpringParams, slowdown: f64) {
+        self.scroll_spring = spring.sanitized();
+        self.animation_slowdown = sanitize_slowdown(slowdown);
+    }
+
+    /// Current physical spring parameters for scroll animations.
+    pub fn spring_params(&self) -> SpringParams {
+        self.scroll_spring
+    }
+
+    /// Current global animation slowdown multiplier.
+    pub fn animation_slowdown(&self) -> f64 {
+        self.animation_slowdown
     }
 
     pub fn set_center_columns(&mut self, mode: CenterColumns) {

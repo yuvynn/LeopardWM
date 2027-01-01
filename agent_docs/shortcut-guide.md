@@ -29,7 +29,9 @@ an empty binding list. A valid non-catalog command uses a generated label and
 the `Other` group so custom bindings never disappear from the query.
 
 `focus_next`, `focus_prev`, `scroll_left`, `scroll_right`, `nudge_left`,
-`nudge_right`, `align_column_left`, `align_column_right`, `float`, `tile`, `focus_floating`, `focus_tiling`, `focus_monitor_next`, and
+`nudge_right`, `align_column_left`, `align_column_right`, `center_visible_columns`,
+`expand_column_to_available_width`, `consume_or_expel_left`, `consume_or_expel_right`,
+`reset_window_height`, `float`, `tile`, `focus_floating`, `focus_tiling`, `focus_monitor_next`, and
 `switch_focus_floating_tiling` are catalog
 actions with no default keyboard binding. They appear in Settings hotkey and gesture
 menus and in the hotkeys query even when unbound; Shortcut Guide exports them

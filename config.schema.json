@@ -42,6 +42,34 @@
           "minimum": 0,
           "type": "integer"
         },
+        "slowdown": {
+          "default": 1.0,
+          "description": "Global Niri-style animation speed multiplier (`1.0` = normal, `< 1.0` = faster,\n`> 1.0` = slower). Clamped to `[0.1, 10.0]`.",
+          "maximum": 10.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "spring_damping_ratio": {
+          "default": 1.0,
+          "description": "Niri spring damping ratio (used when `easing = \"spring\"`).\n`1.0` = critically damped (no bounce), `< 1.0` = subtle bounce (e.g. `0.8`),\n`> 1.0` = overdamped. Clamped to `[0.1, 10.0]`.",
+          "maximum": 10.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "spring_epsilon": {
+          "default": 0.0001,
+          "description": "Niri spring convergence threshold (used when `easing = \"spring\"`).\nSmaller values settle longer with higher precision (default `0.0001`).\nClamped to `[0.00001, 0.1]`.",
+          "maximum": 0.1,
+          "minimum": 0.00001,
+          "type": "number"
+        },
+        "spring_stiffness": {
+          "default": 800.0,
+          "description": "Niri spring stiffness (used when `easing = \"spring\"`).\nHigher values feel snappier (e.g. `800`–`1000`). Clamped to `[1.0, 10000.0]`.",
+          "maximum": 10000.0,
+          "minimum": 1.0,
+          "type": "number"
+        },
         "workspace_switch_duration_ms": {
           "default": 200,
           "description": "Workspace switch transitions (intentionally a touch slower).",
@@ -209,6 +237,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "focus_follows_mouse_max_scroll_amount": {
+          "description": "Niri-style `focus-follows-mouse max-scroll-amount`: maximum fraction of\nviewport width (`0.0` to `1.0`) the strip may scroll when focusing a\nwindow on hover. `0.0` never scrolls on hover; unset allows any scroll.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
         "focus_follows_mouse_skip_shrunk": {
           "default": false,
           "description": "With `layout.fit_unfocused`, don't focus a column on hover while it is\nshrunk to fit; a click focuses it and restores its width. Avoids\naccidental hovers re-expanding a full-width window. Default false.",
@@ -372,6 +406,11 @@
         "track_focus_changes": {
           "default": true,
           "description": "Whether to track window focus changes from Windows.",
+          "type": "boolean"
+        },
+        "workspace_auto_back_and_forth": {
+          "default": false,
+          "description": "Niri-style `workspace-auto-back-and-forth`: switching to the already\nactive workspace automatically jumps back to the previous workspace.",
           "type": "boolean"
         },
         "workspace_edge_wrap": {
@@ -1347,9 +1386,12 @@
         "align_column_left",
         "align_column_right",
         "center_column",
+        "center_visible_columns",
         "close_window",
         "consume_from_left",
         "consume_from_right",
+        "consume_or_expel_left",
+        "consume_or_expel_right",
         "cycle_height",
         "cycle_height_down",
         "cycle_height_up",
@@ -1358,6 +1400,7 @@
         "cycle_width_up",
         "equalize_heights",
         "equalize_widths",
+        "expand_column_to_available_width",
         "expel_to_left",
         "expel_to_right",
         "float",
@@ -1409,6 +1452,7 @@
         "panic_revert",
         "refresh",
         "reload",
+        "reset_window_height",
         "scratchpad_stash",
         "scratchpad_toggle",
         "scroll_left",
@@ -1440,7 +1484,7 @@
     },
     "hotkey_action_variant": {
       "description": "Case-insensitive or hyphenated equivalent of a catalog action ID.",
-      "pattern": "^([Aa][Ll][Ii][Gg][Nn][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Ll][Ee][Ff][Tt]|[Aa][Ll][Ii][Gg][Nn][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Ee][Nn][Tt][Ee][Rr][_-][Cc][Oo][Ll][Uu][Mm][Nn]|[Cc][Ll][Oo][Ss][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Ff][Rr][Oo][Mm][_-][Ll][Ee][Ff][Tt]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Ff][Rr][Oo][Mm][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][_-][Dd][Oo][Ww][Nn]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][_-][Uu][Pp]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh][_-][Dd][Oo][Ww][Nn]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh][_-][Uu][Pp]|[Ee][Qq][Uu][Aa][Ll][Ii][Zz][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][Ss]|[Ee][Qq][Uu][Aa][Ll][Ii][Zz][Ee][_-][Ww][Ii][Dd][Tt][Hh][Ss]|[Ee][Xx][Pp][Ee][Ll][_-][Tt][Oo][_-][Ll][Ee][Ff][Tt]|[Ee][Xx][Pp][Ee][Ll][_-][Tt][Oo][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Ll][Oo][Aa][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Ee][Nn][Dd]|[Ff][Oo][Cc][Uu][Ss][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg]|[Ff][Oo][Cc][Uu][Ss][_-][Ll][Ee][Ff][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Ll][Ee][Ff][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Nn][Ee][Xx][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Uu][Pp]|[Ff][Oo][Cc][Uu][Ss][_-][Nn][Ee][Xx][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Pp][Rr][Ee][Vv]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Oo][Ww][_-][Uu][Pp]|[Ff][Oo][Cc][Uu][Ss][_-][Ss][Tt][Aa][Rr][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Tt][Ii][Ll][Ii][Nn][Gg]|[Ff][Oo][Cc][Uu][Ss][_-][Uu][Pp]|[Mm][Aa][Xx][Ii][Mm][Ii][Zz][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Ee][Nn][Dd]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Ss][Tt][Aa][Rr][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Uu][Pp]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]1|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]2|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]3|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]4|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]5|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]6|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]7|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]8|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]9|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Nn][Ee][Xx][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Pp][Rr][Ee][Vv]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Tt][Oo][_-][Rr][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Tt][Oo][_-][Rr][Oo][Ww][_-][Uu][Pp]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Uu][Pp]|[Nn][Uu][Dd][Gg][Ee][_-][Ll][Ee][Ff][Tt]|[Nn][Uu][Dd][Gg][Ee][_-][Rr][Ii][Gg][Hh][Tt]|[Pp][Aa][Nn][Ii][Cc][_-][Rr][Ee][Vv][Ee][Rr][Tt]|[Rr][Ee][Ff][Rr][Ee][Ss][Hh]|[Rr][Ee][Ll][Oo][Aa][Dd]|[Ss][Cc][Rr][Aa][Tt][Cc][Hh][Pp][Aa][Dd][_-][Ss][Tt][Aa][Ss][Hh]|[Ss][Cc][Rr][Aa][Tt][Cc][Hh][Pp][Aa][Dd][_-][Tt][Oo][Gg][Gg][Ll][Ee]|[Ss][Cc][Rr][Oo][Ll][Ll][_-][Ll][Ee][Ff][Tt]|[Ss][Cc][Rr][Oo][Ll][Ll][_-][Rr][Ii][Gg][Hh][Tt]|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ff][Oo][Cc][Uu][Ss][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg][_-][Tt][Ii][Ll][Ii][Nn][Gg]|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]1|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]2|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]3|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]4|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]5|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]6|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]7|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]8|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]9|[Tt][Ii][Ll][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ff][Uu][Ll][Ll][Ss][Cc][Rr][Ee][Ee][Nn]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ii][Gg][Nn][Oo][Rr][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Nn][Ee][Ww][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Pp][Ll][Aa][Cc][Ee][Mm][Ee][Nn][Tt]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Oo][Vv][Ee][Rr][Vv][Ii][Ee][Ww]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Pp][Aa][Uu][Ss][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ss][Tt][Ii][Cc][Kk][Yy]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Tt][Aa][Bb][Bb][Ee][Dd]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Ll][Aa][Ss][Tt]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Nn][Ee][Xx][Tt]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Pp][Rr][Ee][Vv])$",
+      "pattern": "^([Aa][Ll][Ii][Gg][Nn][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Ll][Ee][Ff][Tt]|[Aa][Ll][Ii][Gg][Nn][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Ee][Nn][Tt][Ee][Rr][_-][Cc][Oo][Ll][Uu][Mm][Nn]|[Cc][Ee][Nn][Tt][Ee][Rr][_-][Vv][Ii][Ss][Ii][Bb][Ll][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][Ss]|[Cc][Ll][Oo][Ss][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Ff][Rr][Oo][Mm][_-][Ll][Ee][Ff][Tt]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Ff][Rr][Oo][Mm][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Oo][Rr][_-][Ee][Xx][Pp][Ee][Ll][_-][Ll][Ee][Ff][Tt]|[Cc][Oo][Nn][Ss][Uu][Mm][Ee][_-][Oo][Rr][_-][Ee][Xx][Pp][Ee][Ll][_-][Rr][Ii][Gg][Hh][Tt]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][_-][Dd][Oo][Ww][Nn]|[Cc][Yy][Cc][Ll][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][_-][Uu][Pp]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh][_-][Dd][Oo][Ww][Nn]|[Cc][Yy][Cc][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh][_-][Uu][Pp]|[Ee][Qq][Uu][Aa][Ll][Ii][Zz][Ee][_-][Hh][Ee][Ii][Gg][Hh][Tt][Ss]|[Ee][Qq][Uu][Aa][Ll][Ii][Zz][Ee][_-][Ww][Ii][Dd][Tt][Hh][Ss]|[Ee][Xx][Pp][Aa][Nn][Dd][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Aa][Vv][Aa][Ii][Ll][Aa][Bb][Ll][Ee][_-][Ww][Ii][Dd][Tt][Hh]|[Ee][Xx][Pp][Ee][Ll][_-][Tt][Oo][_-][Ll][Ee][Ff][Tt]|[Ee][Xx][Pp][Ee][Ll][_-][Tt][Oo][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Ll][Oo][Aa][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Ee][Nn][Dd]|[Ff][Oo][Cc][Uu][Ss][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg]|[Ff][Oo][Cc][Uu][Ss][_-][Ll][Ee][Ff][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Ll][Ee][Ff][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Nn][Ee][Xx][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Uu][Pp]|[Ff][Oo][Cc][Uu][Ss][_-][Nn][Ee][Xx][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Pp][Rr][Ee][Vv]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Ii][Gg][Hh][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Ff][Oo][Cc][Uu][Ss][_-][Rr][Oo][Ww][_-][Uu][Pp]|[Ff][Oo][Cc][Uu][Ss][_-][Ss][Tt][Aa][Rr][Tt]|[Ff][Oo][Cc][Uu][Ss][_-][Tt][Ii][Ll][Ii][Nn][Gg]|[Ff][Oo][Cc][Uu][Ss][_-][Uu][Pp]|[Mm][Aa][Xx][Ii][Mm][Ii][Zz][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Ee][Nn][Dd]|[Mm][Oo][Vv][Ee][_-][Cc][Oo][Ll][Uu][Mm][Nn][_-][Tt][Oo][_-][Ss][Tt][Aa][Rr][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Mm][Oo][Nn][Ii][Tt][Oo][Rr][_-][Uu][Pp]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]1|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]2|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]3|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]4|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]5|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]6|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]7|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]8|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]9|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Nn][Ee][Xx][Tt]|[Mm][Oo][Vv][Ee][_-][Tt][Oo][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Pp][Rr][Ee][Vv]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Ll][Ee][Ff][Tt]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Rr][Ii][Gg][Hh][Tt]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Tt][Oo][_-][Rr][Oo][Ww][_-][Dd][Oo][Ww][Nn]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Tt][Oo][_-][Rr][Oo][Ww][_-][Uu][Pp]|[Mm][Oo][Vv][Ee][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Uu][Pp]|[Nn][Uu][Dd][Gg][Ee][_-][Ll][Ee][Ff][Tt]|[Nn][Uu][Dd][Gg][Ee][_-][Rr][Ii][Gg][Hh][Tt]|[Pp][Aa][Nn][Ii][Cc][_-][Rr][Ee][Vv][Ee][Rr][Tt]|[Rr][Ee][Ff][Rr][Ee][Ss][Hh]|[Rr][Ee][Ll][Oo][Aa][Dd]|[Rr][Ee][Ss][Ee][Tt][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Hh][Ee][Ii][Gg][Hh][Tt]|[Ss][Cc][Rr][Aa][Tt][Cc][Hh][Pp][Aa][Dd][_-][Ss][Tt][Aa][Ss][Hh]|[Ss][Cc][Rr][Aa][Tt][Cc][Hh][Pp][Aa][Dd][_-][Tt][Oo][Gg][Gg][Ll][Ee]|[Ss][Cc][Rr][Oo][Ll][Ll][_-][Ll][Ee][Ff][Tt]|[Ss][Cc][Rr][Oo][Ll][Ll][_-][Rr][Ii][Gg][Hh][Tt]|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ff][Oo][Cc][Uu][Ss][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg][_-][Tt][Ii][Ll][Ii][Nn][Gg]|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]1|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]2|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]3|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]4|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]5|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]6|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]7|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]8|[Ss][Ww][Ii][Tt][Cc][Hh][_-][Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-]9|[Tt][Ii][Ll][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ff][Ll][Oo][Aa][Tt][Ii][Nn][Gg]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ff][Uu][Ll][Ll][Ss][Cc][Rr][Ee][Ee][Nn]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ii][Gg][Nn][Oo][Rr][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Nn][Ee][Ww][_-][Ww][Ii][Nn][Dd][Oo][Ww][_-][Pp][Ll][Aa][Cc][Ee][Mm][Ee][Nn][Tt]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Oo][Vv][Ee][Rr][Vv][Ii][Ee][Ww]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Pp][Aa][Uu][Ss][Ee]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Ss][Tt][Ii][Cc][Kk][Yy]|[Tt][Oo][Gg][Gg][Ll][Ee][_-][Tt][Aa][Bb][Bb][Ee][Dd]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Ll][Aa][Ss][Tt]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Nn][Ee][Xx][Tt]|[Ww][Oo][Rr][Kk][Ss][Pp][Aa][Cc][Ee][_-][Pp][Rr][Ee][Vv])$",
       "type": "string"
     },
     "renamed_hotkey_action": {
@@ -1529,6 +1573,10 @@
         "overview_duration_ms": 150,
         "reduce_motion_on_battery": true,
         "scroll_duration_ms": 200,
+        "slowdown": 1.0,
+        "spring_damping_ratio": 1.0,
+        "spring_epsilon": 0.0001,
+        "spring_stiffness": 800.0,
         "workspace_switch_duration_ms": 200
       },
       "description": "Animation timing configuration."
@@ -1590,6 +1638,7 @@
         "tab_close_action": "close_window",
         "taskbar_buttons": "hide_offscreen",
         "track_focus_changes": true,
+        "workspace_auto_back_and_forth": false,
         "workspace_edge_wrap": "off"
       },
       "description": "Behavior configuration."

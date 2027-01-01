@@ -73,6 +73,10 @@ pub(crate) fn to_ipc_command(cmd: &Commands) -> IpcCommand {
             ConsumeDirection::Left => IpcCommand::ConsumeFromLeft,
             ConsumeDirection::Right => IpcCommand::ConsumeFromRight,
         },
+        Commands::ConsumeOrExpel { direction } => match direction {
+            ExpelDirection::Left => IpcCommand::ConsumeOrExpelLeft,
+            ExpelDirection::Right => IpcCommand::ConsumeOrExpelRight,
+        },
         Commands::Resize { delta } => IpcCommand::Resize { delta: *delta },
         Commands::FocusMonitor { direction } => match direction {
             FocusMonitorTarget::Left => IpcCommand::FocusMonitorLeft,
@@ -111,9 +115,11 @@ pub(crate) fn to_ipc_command(cmd: &Commands) -> IpcCommand {
             fraction: *fraction,
         },
         Commands::CenterColumn => IpcCommand::CenterColumn,
+        Commands::CenterVisibleColumns => IpcCommand::CenterVisibleColumns,
         Commands::AlignColumnLeft => IpcCommand::AlignColumnLeft,
         Commands::AlignColumnRight => IpcCommand::AlignColumnRight,
         Commands::MaximizeColumn => IpcCommand::MaximizeColumn,
+        Commands::ExpandColumn => IpcCommand::ExpandColumnToAvailableWidth,
         Commands::EqualizeWidths => IpcCommand::EqualizeColumnWidths,
         Commands::CycleWidth => IpcCommand::CycleWidth,
         Commands::CycleHeight => IpcCommand::CycleHeight,
@@ -121,6 +127,7 @@ pub(crate) fn to_ipc_command(cmd: &Commands) -> IpcCommand {
         Commands::CycleWidthDown => IpcCommand::CycleWidthDown,
         Commands::CycleHeightUp => IpcCommand::CycleHeightUp,
         Commands::CycleHeightDown => IpcCommand::CycleHeightDown,
+        Commands::ResetHeight => IpcCommand::ResetWindowHeight,
         Commands::EqualizeHeights => IpcCommand::EqualizeColumnHeights,
         Commands::Workspace { number, monitor } => match monitor {
             Some(monitor_device_name) => IpcCommand::SwitchWorkspaceOnMonitor {

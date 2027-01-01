@@ -35,6 +35,10 @@ impl AppState {
             self.config.animation.scroll_duration_ms,
             self.config.animation.easing,
         );
+        ws.set_spring_params(
+            self.config.animation.spring_params(),
+            self.config.animation.slowdown,
+        );
     }
 
     pub(crate) fn save_state(&self) -> Result<()> {
@@ -395,6 +399,10 @@ impl AppState {
                     self.config.animation.scroll_duration_ms,
                     self.config.animation.easing,
                 );
+                empty.set_spring_params(
+                    self.config.animation.spring_params(),
+                    self.config.animation.slowdown,
+                );
                 entry.push(empty);
             }
             entry[ws_idx] = ws;
@@ -581,6 +589,10 @@ impl AppState {
                         ws.set_scroll_animation(
                             self.config.animation.scroll_duration_ms,
                             self.config.animation.easing,
+                        );
+                        ws.set_spring_params(
+                            self.config.animation.spring_params(),
+                            self.config.animation.slowdown,
                         );
                         ws_vec.push(ws);
                     }

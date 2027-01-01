@@ -65,6 +65,9 @@ Move left/right and move-window directions nudge a focused floating window by `m
 | `lwm consume` | Choose an adjacent column to consume from. |
 | `lwm consume left` | Pull a window from the left column into the focused column. |
 | `lwm consume right` | Pull a window from the right column into the focused column. |
+| `lwm consume-or-expel` | Niri-style single-key column stacking/unstacking: choose a direction. |
+| `lwm consume-or-expel left` | Consume an alone window into the left column, or expel a stacked window to a new column on the left. |
+| `lwm consume-or-expel right` | Consume an alone window into the right column, or expel a stacked window to a new column on the right. |
 
 ## Workspaces and monitors
 
@@ -101,9 +104,11 @@ With a floating window focused, `set-width` and width/height preset commands siz
 | `lwm resize` | Required `-d, --delta <PIXELS>` changes focused column width in pixels. Use `--delta=-50` for a negative delta. |
 | `lwm set-width` | Required `-f, --fraction <FRACTION>` sets column width as a finite fraction of the viewport, or floating width as a fraction of the work area, from 0.1 to 1.0 inclusive. Example: `lwm set-width --fraction 0.5`. |
 | `lwm center-column` | Center the focused column, or center a floating window in the work area. |
+| `lwm center-visible-columns` | Center all currently fully visible columns as one group in the viewport (Niri-style). |
 | `lwm align-column-left` | Align the focused column or floating window to the left edge. |
 | `lwm align-column-right` | Align the focused column or floating window to the right edge. |
 | `lwm maximize-column` | Toggle the focused column filling the viewport width. |
+| `lwm expand-column` | Expand the focused column to fill remaining horizontal viewport space not occupied by other visible columns (Niri-style). |
 | `lwm equalize-widths` | Equalize column widths. |
 | `lwm cycle-width` | Cycle column or floating window width to the next preset, wrapping at the end. |
 | `lwm cycle-width-up` | Cycle column or floating window width up through presets. |
@@ -111,6 +116,7 @@ With a floating window focused, `set-width` and width/height preset commands siz
 | `lwm cycle-height` | Cycle window height to the next preset, wrapping at the end, including floating windows. |
 | `lwm cycle-height-up` | Cycle window height up through presets, including floating windows. |
 | `lwm cycle-height-down` | Cycle window height down through presets, including floating windows. |
+| `lwm reset-height` | Reset the focused window's height weight back to its equal default share (Niri-style). |
 | `lwm equalize-heights` | Equalize window heights in the focused column. |
 
 ## Window modes

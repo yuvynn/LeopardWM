@@ -13,8 +13,8 @@ pub(crate) fn interpolate_rect(
     leopardwm_core_layout::Rect::new(
         start.x + ((target.x - start.x) as f64 * progress).round() as i32,
         start.y + ((target.y - start.y) as f64 * progress).round() as i32,
-        start.width + ((target.width - start.width) as f64 * progress).round() as i32,
-        start.height + ((target.height - start.height) as f64 * progress).round() as i32,
+        (start.width + ((target.width - start.width) as f64 * progress).round() as i32).max(1),
+        (start.height + ((target.height - start.height) as f64 * progress).round() as i32).max(1),
     )
 }
 
@@ -268,13 +268,22 @@ impl AppState {
         // paint it on the rect this transition is about to leave.
         let defer_focus_border = self.clear_layout_transition();
         self.animation_requires_compositor_nudge = true;
+        let effective_duration_ms = self
+            .config
+            .animation
+            .effective_transition_duration_ms(duration_ms);
+        let spring_params = (effective_duration_ms > 0
+            && self.config.animation.easing == leopardwm_core_layout::Easing::Spring)
+            .then(|| self.config.animation.spring_params());
         self.layout_transition = Some(LayoutTransition {
             start_rects,
             exit_rects,
             exit_provenance,
             elapsed_ms: 16,
-            duration_ms,
+            duration_ms: effective_duration_ms,
             easing: self.config.animation.easing,
+            spring_params,
+            slowdown: self.config.animation.slowdown,
             ghosted_wids,
             suppress_landing_focus_resync: false,
             defer_focus_border,
@@ -316,13 +325,22 @@ impl AppState {
                     })
             })
             .collect();
+        let effective_duration_ms = self
+            .config
+            .animation
+            .effective_transition_duration_ms(duration_ms);
+        let spring_params = (effective_duration_ms > 0
+            && self.config.animation.easing == leopardwm_core_layout::Easing::Spring)
+            .then(|| self.config.animation.spring_params());
         self.layout_transition = Some(LayoutTransition {
             start_rects,
             exit_rects,
             exit_provenance,
             elapsed_ms: 16,
-            duration_ms,
+            duration_ms: effective_duration_ms,
             easing: self.config.animation.easing,
+            spring_params,
+            slowdown: self.config.animation.slowdown,
             ghosted_wids: std::collections::HashSet::new(),
             suppress_landing_focus_resync: false,
             defer_focus_border: false,

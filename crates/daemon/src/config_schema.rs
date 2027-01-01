@@ -558,6 +558,31 @@ fn apply_field_constraints(defs: &mut Map<String, Value>) {
         Some(super::MAX_OVERVIEW_ZOOM),
     );
     set_bounds(
+        prop_mut(defs, "BehaviorConfig", "focus_follows_mouse_max_scroll_amount"),
+        Some(0.0),
+        Some(1.0),
+    );
+    set_bounds(
+        prop_mut(defs, "AnimationConfig", "spring_damping_ratio"),
+        Some(leopardwm_core_layout::MIN_SPRING_DAMPING_RATIO),
+        Some(leopardwm_core_layout::MAX_SPRING_DAMPING_RATIO),
+    );
+    set_bounds(
+        prop_mut(defs, "AnimationConfig", "spring_stiffness"),
+        Some(leopardwm_core_layout::MIN_SPRING_STIFFNESS),
+        Some(leopardwm_core_layout::MAX_SPRING_STIFFNESS),
+    );
+    set_bounds(
+        prop_mut(defs, "AnimationConfig", "spring_epsilon"),
+        Some(leopardwm_core_layout::MIN_SPRING_EPSILON),
+        Some(leopardwm_core_layout::MAX_SPRING_EPSILON),
+    );
+    set_bounds(
+        prop_mut(defs, "AnimationConfig", "slowdown"),
+        Some(leopardwm_core_layout::MIN_ANIMATION_SLOWDOWN),
+        Some(leopardwm_core_layout::MAX_ANIMATION_SLOWDOWN),
+    );
+    set_bounds(
         prop_mut(defs, "WindowRule", "column_width"),
         Some(0.05),
         Some(1.0),

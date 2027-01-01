@@ -101,6 +101,8 @@ log_level = "info"
 focus_follows_mouse = false
 # With [layout] fit_unfocused, skip hover focus on columns currently shrunk to fit (click to focus)
 # focus_follows_mouse_skip_shrunk = false
+# Niri-style max scroll fraction (0.0-1.0) allowed when focusing a window on hover (0.0 = never scroll on hover)
+# focus_follows_mouse_max_scroll_amount = 0.1
 
 # Switch to the target workspace when a window rule's open_on_workspace sends a
 # new window to an inactive workspace (per-rule switch_to_workspace overrides).
@@ -168,6 +170,10 @@ focus_follows_mouse = false
 # The strip overview leaves them out as well.
 # skip_empty_workspaces = false
 
+# Niri-style workspace-auto-back-and-forth: switching to the active workspace
+# returns to the previous workspace on that monitor.
+# workspace_auto_back_and_forth = false
+
 # Switch to the destination workspace when moving the focused window.
 # follow_window_to_workspace = false
 
@@ -223,12 +229,18 @@ opacity = 128
 [animation]
 # Animation timing. Durations in milliseconds; 0 = snap instantly.
 # easing accepts "linear" | "ease_in" | "ease_out" | "ease_in_out" | "spring".
-# Pond (Niri) preset: layout=320, workspace_switch=300, scroll=280, overview=280, easing="spring".
+# Niri spring physics (used when easing = "spring"):
+#   damping_ratio = 1.0 (smooth, no bounce) or 0.8 (gentle Niri bounce),
+#   stiffness = 800.0 (snappy), epsilon = 0.0001, slowdown = 1.0.
 layout_duration_ms = 150            # column move / resize / tab changes
 workspace_switch_duration_ms = 200  # switching workspaces
 scroll_duration_ms = 200            # scrolling a column into view
 overview_duration_ms = 150          # overview open/close zoom
 easing = "ease_out"
+# spring_damping_ratio = 1.0
+# spring_stiffness = 800.0
+# spring_epsilon = 0.0001
+# slowdown = 1.0
 # Skip animations while on battery / Windows power saver (saves power).
 # Set false to keep animations on battery. The Windows "show animations"
 # accessibility setting is always honored regardless.

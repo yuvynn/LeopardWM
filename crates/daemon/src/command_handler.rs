@@ -232,7 +232,8 @@ fn fullscreen_policy(cmd: &IpcCommand) -> FullscreenPolicy {
         | FocusRow { .. } => FullscreenPolicy::FollowFocus,
         MoveColumnLeft | MoveColumnRight | MoveColumnToStart | MoveColumnToEnd | MoveWindowLeft
         | MoveWindowRight | MoveWindowToRowUp | MoveWindowToRowDown | ExpelToLeft
-        | ExpelToRight | ConsumeFromLeft | ConsumeFromRight | ToggleTabbed => {
+        | ExpelToRight | ConsumeFromLeft | ConsumeFromRight | ConsumeOrExpelLeft
+        | ConsumeOrExpelRight | ToggleTabbed => {
             FullscreenPolicy::Exit
         }
         Resize { .. }
@@ -247,10 +248,13 @@ fn fullscreen_policy(cmd: &IpcCommand) -> FullscreenPolicy {
         | CycleHeightUp
         | CycleHeightDown
         | CenterColumn
+        | CenterVisibleColumns
         | AlignColumnLeft
         | AlignColumnRight
         | MaximizeColumn
+        | ExpandColumnToAvailableWidth
         | EqualizeColumnWidths
+        | ResetWindowHeight
         | EqualizeColumnHeights
         | FocusFloating
         | FocusTiling
@@ -310,6 +314,9 @@ fn floating_policy(cmd: &IpcCommand) -> FloatingPolicy {
         | NudgeLeft
         | NudgeRight => FloatingPolicy::Target,
         MaximizeColumn
+        | ExpandColumnToAvailableWidth
+        | CenterVisibleColumns
+        | ResetWindowHeight
         | EqualizeColumnHeights
         | ToggleTabbed
         | MoveColumnToStart
@@ -321,6 +328,8 @@ fn floating_policy(cmd: &IpcCommand) -> FloatingPolicy {
         | MoveWindowToRowDown
         | ConsumeFromLeft
         | ConsumeFromRight
+        | ConsumeOrExpelLeft
+        | ConsumeOrExpelRight
         | ExpelToLeft
         | ExpelToRight => FloatingPolicy::Ignore,
         _ => FloatingPolicy::Unchanged,
@@ -1187,6 +1196,7 @@ impl AppState {
         response
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_command_inner(&mut self, cmd: IpcCommand) -> IpcResponse {
         if is_focus_navigation(&cmd) {
             self.pending_sticky_refocus = None;
@@ -1276,6 +1286,16 @@ impl AppState {
                 CheckedCommandPolicy::SyncFocus,
                 "Consumed window from right",
                 Workspace::consume_from_right,
+            ),
+            IpcCommand::ConsumeOrExpelLeft => self.execute_strip_mutation(
+                CheckedCommandPolicy::SyncFocusAndWarpOnMove,
+                "Consumed or expelled window left",
+                Workspace::consume_or_expel_left,
+            ),
+            IpcCommand::ConsumeOrExpelRight => self.execute_strip_mutation(
+                CheckedCommandPolicy::SyncFocusAndWarpOnMove,
+                "Consumed or expelled window right",
+                Workspace::consume_or_expel_right,
             ),
             IpcCommand::MoveWindowUp => self.move_window_vertical(true),
             IpcCommand::MoveWindowDown => self.move_window_vertical(false),
@@ -1402,6 +1422,12 @@ impl AppState {
                 ws.center_focused_column_animated(vw);
                 info!("Centered focused column");
             }),
+            IpcCommand::CenterVisibleColumns => {
+                self.execute_workspace_command(false, false, |ws, vw| {
+                    ws.center_visible_columns_animated(vw);
+                    info!("Centered visible columns");
+                })
+            }
             IpcCommand::AlignColumnLeft => self.execute_workspace_command(false, false, |ws, vw| {
                 ws.align_focused_column_animated(ColumnAlignment::Left, vw);
             }),
@@ -1413,6 +1439,16 @@ impl AppState {
                 ws.center_focused_column_animated(vw);
                 info!("Maximize column: {}", if entering { "on" } else { "off" });
             }),
+            IpcCommand::ExpandColumnToAvailableWidth => {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, vw| {
+                    let changed = ws.expand_column_to_available_width(vw);
+                    let outcome = ensure_visible_after_mutation(ws, vw, changed);
+                    if changed {
+                        info!("Expanded column to available width");
+                    }
+                    outcome
+                })
+            }
             IpcCommand::EqualizeColumnWidths => self.reset_or_equalize_column_widths(),
             IpcCommand::CycleWidth
             | IpcCommand::CycleHeight
@@ -1420,6 +1456,16 @@ impl AppState {
             | IpcCommand::CycleWidthDown
             | IpcCommand::CycleHeightUp
             | IpcCommand::CycleHeightDown => self.handle_preset_cycle(cmd),
+            IpcCommand::ResetWindowHeight => {
+                self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _vw| {
+                    if ws.reset_focused_window_height() {
+                        info!("Reset focused window height");
+                        WorkspaceCommandChange::Structural
+                    } else {
+                        WorkspaceCommandChange::None
+                    }
+                })
+            }
             IpcCommand::EqualizeColumnHeights => {
                 self.execute_checked_workspace_command(CheckedCommandPolicy::NoSync, |ws, _vw| {
                     if ws.equalize_focused_column_heights() {
@@ -1582,14 +1628,14 @@ impl AppState {
                 let rects = ws.row_rects(viewport);
                 for (idx, r) in rects.iter().enumerate() {
                     if r.contains_point(cx, cy) {
-                        ws.scroll_row_by(idx, delta, vw);
+                        ws.scroll_row_by_animated(idx, delta, vw);
                         scrolled = true;
                         break;
                     }
                 }
             }
             if !scrolled {
-                ws.scroll_by(delta, vw);
+                ws.scroll_by_animated(delta, vw);
             }
             info!("Scrolled by {}", delta);
         })
@@ -2522,6 +2568,24 @@ impl AppState {
         }
         let current_idx = self.active_workspace_idx(monitor);
         if idx == current_idx {
+            if self.config.behavior.workspace_auto_back_and_forth
+                && relative_forward.is_none()
+                && focus_target.is_none()
+                && carried.is_none()
+            {
+                if let Some(&prev_idx) = self.previous_workspace.get(&monitor) {
+                    if prev_idx != current_idx {
+                        return self.switch_workspace_carrying(
+                            monitor,
+                            (prev_idx + 1) as u8,
+                            None,
+                            focus_target_monitor,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
             if focus_target_monitor {
                 if let Err(e) = self.apply_layout() {
                     return IpcResponse::error(format!("Failed to apply layout: {}", e));

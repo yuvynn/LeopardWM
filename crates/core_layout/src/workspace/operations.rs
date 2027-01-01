@@ -756,6 +756,38 @@ impl Workspace {
         true
     }
 
+    /// Niri-style single-key column manipulation (left):
+    /// - If the focused column contains a single window, moves/consumes it into the column on the left.
+    /// - If the focused column contains multiple windows, expels the focused window into a new
+    ///   column on the left.
+    pub fn consume_or_expel_left(&mut self) -> bool {
+        let fr = self.focused_row;
+        let Some(col) = self.rows[fr].columns.get(self.rows[fr].focused_column) else {
+            return false;
+        };
+        if col.len() > 1 {
+            self.expel_to_left()
+        } else {
+            self.move_window_left()
+        }
+    }
+
+    /// Niri-style single-key column manipulation (right):
+    /// - If the focused column contains a single window, moves/consumes it into the column on the right.
+    /// - If the focused column contains multiple windows, expels the focused window into a new
+    ///   column on the right.
+    pub fn consume_or_expel_right(&mut self) -> bool {
+        let fr = self.focused_row;
+        let Some(col) = self.rows[fr].columns.get(self.rows[fr].focused_column) else {
+            return false;
+        };
+        if col.len() > 1 {
+            self.expel_to_right()
+        } else {
+            self.move_window_right()
+        }
+    }
+
     /// Append and focus the first non-minimized window from the nearest
     /// active column to the right, skipping minimized-only columns.
     /// Remove the source column if it empties.
@@ -913,6 +945,100 @@ impl Workspace {
             0.0,
             max_scroll as f64,
         );
+    }
+
+    /// Smoothly scroll the focused row's strip by `delta` pixels using the configured
+    /// scroll animation (accumulating smoothly onto any in-flight scroll target).
+    pub fn scroll_by_animated(&mut self, delta: f64, viewport_width: i32) {
+        let fr = self.focused_row;
+        self.scroll_row_by_animated(fr, delta, viewport_width);
+    }
+
+    /// Smoothly scroll a specific row's strip by `delta` pixels.
+    /// Falls back to immediate scroll when `reduce_motion` is active or duration is 0.
+    pub fn scroll_row_by_animated(&mut self, row_idx: usize, delta: f64, viewport_width: i32) {
+        if self.reduce_motion || self.scroll_duration_ms == 0 {
+            self.scroll_row_by(row_idx, delta, viewport_width);
+            return;
+        }
+        let row_total_w = self.total_width_for_row(row_idx, viewport_width);
+        let vis_w = self.visible_width(viewport_width);
+        let Some(row) = self.rows.get_mut(row_idx) else {
+            return;
+        };
+        row.edge_alignment = None;
+        let base = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |anim| anim.target());
+        let safe_delta = if delta.is_finite() { delta } else { 0.0 };
+        let new_offset = base + safe_delta;
+        let max_scroll = (row_total_w - vis_w).max(0) as f64;
+        let clamped = self.clamp_scroll_offset_for_row(
+            row_idx,
+            new_offset,
+            viewport_width,
+            0.0,
+            max_scroll,
+        );
+        self.animate_scroll_to_for_row(row_idx, clamped, None, None);
+    }
+
+    /// Compute how many pixels the strip would scroll if `window_id` were focused and revealed.
+    /// Used by Niri-style `focus_follows_mouse_max_scroll_amount` to prevent jarring edge jumps.
+    pub fn scroll_delta_to_reveal_window(
+        &self,
+        window_id: WindowId,
+        viewport_width: i32,
+    ) -> Option<f64> {
+        if self.fullscreen_window.is_some() || self.is_floating(window_id) {
+            return Some(0.0);
+        }
+        let (row_idx, col_idx, _) = self.find_window_location_rc(window_id)?;
+        let row = self.rows.get(row_idx)?;
+        let column = row.columns.get(col_idx)?;
+        if !self.is_column_active(column) {
+            return Some(0.0);
+        }
+        let vis_w = self.visible_width(viewport_width);
+        if vis_w <= 0 {
+            return Some(0.0);
+        }
+        let col_x = self.column_x_for_row(row_idx, col_idx, viewport_width);
+        let col_width = self.effective_column_width(row_idx, column, viewport_width);
+        let current = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |anim| anim.target());
+        let target_offset = if self.should_center(col_width, vis_w) {
+            let col_center = col_x.saturating_add(col_width / 2);
+            (col_center.saturating_sub(vis_w / 2)) as f64
+        } else {
+            let scroll_left = current.round() as i32;
+            let scroll_right = scroll_left.saturating_add(vis_w);
+            let col_right = col_x.saturating_add(col_width);
+            if col_x < scroll_left {
+                col_x as f64
+            } else if col_right > scroll_right {
+                col_right.saturating_sub(vis_w) as f64
+            } else {
+                return Some(0.0);
+            }
+        };
+        let max_scroll = (self.total_width_for_row(row_idx, viewport_width) - vis_w).max(0) as f64;
+        let min_scroll = if self.center_past_edges {
+            f64::NEG_INFINITY
+        } else {
+            0.0
+        };
+        let clamped = self.clamp_scroll_offset_for_row(
+            row_idx,
+            target_offset,
+            viewport_width,
+            min_scroll,
+            max_scroll,
+        );
+        Some((clamped - current).abs())
     }
 
     fn past_edge_scroll_bounds_for_row(&self, row_idx: usize, viewport_width: i32) -> (f64, f64) {
@@ -1198,6 +1324,8 @@ impl Workspace {
         } else {
             0.0
         };
+        let spring = self.scroll_spring;
+        let slowdown = self.animation_slowdown;
         let Some(row) = self.rows.get_mut(row_idx) else {
             return;
         };
@@ -1215,12 +1343,14 @@ impl Workspace {
             return;
         }
 
-        row.active_animation = Some(ScrollAnimation::with_velocity(
+        row.active_animation = Some(ScrollAnimation::with_spring(
             start,
             target,
             duration,
             ease,
             prev_velocity,
+            spring,
+            slowdown,
         ));
     }
 
@@ -1348,6 +1478,79 @@ impl Workspace {
     /// Center the focused column in the viewport with animation.
     pub fn center_focused_column_animated(&mut self, viewport_width: i32) {
         self.align_focused_column_animated(ColumnAlignment::Center, viewport_width);
+    }
+
+    /// Niri-style `center-visible-columns`: center all currently fully visible active
+    /// columns as one group in the viewport. Falls back to centering the focused column
+    /// when no column fits completely inside the viewport.
+    pub fn center_visible_columns_animated(&mut self, viewport_width: i32) {
+        let fr = self.focused_row;
+        let Some(row) = self.rows.get(fr) else {
+            return;
+        };
+        if row.columns.is_empty() {
+            return;
+        }
+        let vis_w = self.visible_width(viewport_width);
+        if vis_w <= 0 {
+            return;
+        }
+        let current = row
+            .active_animation
+            .as_ref()
+            .map_or(row.scroll_offset, |anim| anim.target());
+        let scroll_left = current.round() as i32;
+        let scroll_right = scroll_left.saturating_add(vis_w);
+
+        let mut span_left: Option<i32> = None;
+        let mut span_right: Option<i32> = None;
+        let mut cursor_x = 0_i32;
+        let gap = self.gap.max(0);
+        for column in &row.columns {
+            if !self.is_column_active(column) {
+                continue;
+            }
+            let width = self.effective_column_width(fr, column, viewport_width);
+            let col_right = cursor_x.saturating_add(width);
+            if cursor_x >= scroll_left.saturating_sub(1)
+                && col_right <= scroll_right.saturating_add(1)
+            {
+                span_left = Some(span_left.map_or(cursor_x, |l| l.min(cursor_x)));
+                span_right = Some(span_right.map_or(col_right, |r| r.max(col_right)));
+            }
+            cursor_x = col_right.saturating_add(gap);
+        }
+
+        let (Some(left), Some(right)) = (span_left, span_right) else {
+            self.center_focused_column_animated(viewport_width);
+            return;
+        };
+        self.rows[fr].edge_alignment = None;
+        let span_width = right.saturating_sub(left);
+        let raw_target = (left.saturating_add(span_width / 2).saturating_sub(vis_w / 2)) as f64;
+        if self.center_past_edges {
+            if self.reduce_motion {
+                self.stop_animation();
+                self.rows[fr].scroll_offset = raw_target;
+            } else {
+                self.animate_scroll_to_for_row(fr, raw_target, None, None);
+            }
+        } else {
+            let max_scroll = (self.total_width_for_row(fr, viewport_width) - vis_w).max(0) as f64;
+            let target = self.clamp_scroll_offset_for_row(
+                fr,
+                raw_target,
+                viewport_width,
+                0.0,
+                max_scroll,
+            );
+            if self.reduce_motion {
+                self.stop_animation();
+                self.rows[fr].scroll_offset = target;
+            } else {
+                self.animate_scroll_to_for_row(fr, target, None, None);
+            }
+        }
     }
 
     /// Align the focused column with animation, exposing the named edge when oversized.

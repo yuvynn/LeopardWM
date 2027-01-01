@@ -492,6 +492,10 @@ pub enum IpcCommand {
     ConsumeFromLeft,
     /// Pull the top window of the column to the right into the focused column.
     ConsumeFromRight,
+    /// Niri-style single-key column op: consume alone window into left column, or expel stacked window left.
+    ConsumeOrExpelLeft,
+    /// Niri-style single-key column op: consume alone window into right column, or expel stacked window right.
+    ConsumeOrExpelRight,
     /// Move the focused window up within the column.
     MoveWindowUp,
     /// Move the focused window down within the column.
@@ -598,12 +602,16 @@ pub enum IpcCommand {
     },
     /// Center the focused column in the viewport.
     CenterColumn,
+    /// Niri-style: center all currently fully visible columns as one group in the viewport.
+    CenterVisibleColumns,
     /// Align the focused column with the left edge.
     AlignColumnLeft,
     /// Align the focused column with the right edge.
     AlignColumnRight,
     /// Toggle the focused column to fill the viewport width.
     MaximizeColumn,
+    /// Niri-style: expand the focused column to fill remaining space left by other visible columns.
+    ExpandColumnToAvailableWidth,
     /// Equalize all column widths.
     EqualizeColumnWidths,
     /// Cycle focused column width through presets, wrapping at the end.
@@ -618,6 +626,8 @@ pub enum IpcCommand {
     CycleHeightUp,
     /// Cycle focused window height down through presets.
     CycleHeightDown,
+    /// Niri-style: reset the focused window's height weight back to equal default share.
+    ResetWindowHeight,
     /// Equalize height weights in the focused column.
     EqualizeColumnHeights,
     /// Query daemon status information.
